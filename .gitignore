@@ -1,0 +1,10 @@
+.gradle/
+.gradle-user/
+build/
+run/
+out/
+gradle-dist/
+*.zip
+*.log
+hs_err_pid*
+replay_pid*
