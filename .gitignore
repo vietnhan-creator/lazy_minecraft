@@ -1,5 +1,6 @@
 .gradle/
 .gradle-user/
+bin/
 build/
 run/
 out/
@@ -8,3 +9,4 @@ gradle-dist/
 *.log
 hs_err_pid*
 replay_pid*
+lazy_minecraft/
