@@ -52,7 +52,7 @@ A simple control panel for starting or stopping the active pipeline, checking th
 
 ### Containers
 
-![Containers](docs/images/z7726294347474_d491704e0b5fbcf74c8ec3209fa501fe.jpg)
+![Containers](docs/images/z7726294356277_0a09e0d10f66002a6b034bf399372376.jpg)
 
 Nearby storage discovery, managed container registration, filtering, and quick navigation back to saved locations.
 
@@ -64,7 +64,7 @@ Scan radius, nametag range, hotkeys, auto-eat settings, and profile-level config
 
 ### Node Editor
 
-![Node Editor](docs/images/z7726294356277_0a09e0d10f66002a6b034bf399372376.jpg)
+![Node Editor](docs/images/z7726294347474_d491704e0b5fbcf74c8ec3209fa501fe.jpg)
 
 A visual pipeline layout where nodes can be linked together into a repeatable automation flow with undo and redo support.
 
