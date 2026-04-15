@@ -13,6 +13,8 @@ public class BotManagerConfig {
     private List<FilterProfile> filterProfiles = new ArrayList<>();
     private List<PipelineStepConfig> pipeline = new ArrayList<>();
     private List<PipelineConnectionConfig> pipelineConnections = new ArrayList<>();
+    private List<PipelineProfile> pipelineProfiles = new ArrayList<>();
+    private String activePipelineProfileId = "";
     private boolean showChestNametags = true;
     private int nametagRange = 20;
     private int openGuiKeyCode = 344; // Default Right Shift
@@ -90,6 +92,22 @@ public class BotManagerConfig {
 
     public void setPipelineConnections(List<PipelineConnectionConfig> pipelineConnections) {
         this.pipelineConnections = pipelineConnections != null ? pipelineConnections : new ArrayList<>();
+    }
+
+    public List<PipelineProfile> getPipelineProfiles() {
+        return pipelineProfiles != null ? pipelineProfiles : new ArrayList<>();
+    }
+
+    public void setPipelineProfiles(List<PipelineProfile> pipelineProfiles) {
+        this.pipelineProfiles = pipelineProfiles != null ? pipelineProfiles : new ArrayList<>();
+    }
+
+    public String getActivePipelineProfileId() {
+        return activePipelineProfileId;
+    }
+
+    public void setActivePipelineProfileId(String activePipelineProfileId) {
+        this.activePipelineProfileId = activePipelineProfileId;
     }
 
     public boolean isShowChestNametags() {

@@ -155,6 +155,7 @@ public final class ConfigManager {
         
         FilterProfileRegistry.load(config.getFilterProfiles());
         ChestRegistry.load(config.getChests());
+        PipelineProfileRegistry.load(config.getPipelineProfiles(), config.getActivePipelineProfileId());
         orchestrator.setSkipFailedNodes(config.isSkipFailedNodes());
         orchestrator.loadPipeline(config.getPipeline(), config.getPipelineConnections());
 
@@ -204,6 +205,8 @@ public final class ConfigManager {
         snapshot.setFilterProfiles(FilterProfileRegistry.snapshot());
         snapshot.setPipeline(orchestrator.snapshotPipeline());
         snapshot.setPipelineConnections(orchestrator.snapshotConnections());
+        snapshot.setPipelineProfiles(PipelineProfileRegistry.snapshot());
+        snapshot.setActivePipelineProfileId(PipelineProfileRegistry.getActiveProfileId());
         
         // Save hotkeys
         snapshot.setOpenGuiKeyCode(getKeyBindingCode(BotManagerMod.getOpenGuiKey()));

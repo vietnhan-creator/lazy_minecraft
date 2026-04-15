@@ -44,12 +44,14 @@ public class AutoSmeltNode extends AbstractPipelineNode {
     private static final int STATION_SEARCH_RADIUS = 20;
     private static final int STATION_OPEN_RETRY_TICKS = 10;
     private static final int MAX_STATION_OPEN_ATTEMPTS = 6;
+    private static final int PLACEMENT_SEARCH_RADIUS = 8;
 
     private enum State {
         IDLE,
         PREPARING_TARGET,
         SEARCHING_STATION,
         TRAVELING,
+        TRAVELING_TO_PLACEMENT,
         PLACING_STATION,
         OPENING_STATION,
         CRAFTING_PREREQUISITE_FURNACE,
@@ -62,13 +64,45 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         FAILURE
     }
 
+    public enum SmeltGoalMode {
+        EXACT_AMOUNT("Exact Amount"),
+        ALL_MATCHING_INPUT("All Matching Input");
+
+        private final String label;
+
+        SmeltGoalMode(String label) {
+            this.label = label;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public static SmeltGoalMode fromString(String rawValue) {
+            if (rawValue == null || rawValue.isBlank()) {
+                return EXACT_AMOUNT;
+            }
+            try {
+                return SmeltGoalMode.valueOf(rawValue.trim().toUpperCase());
+            } catch (IllegalArgumentException ignored) {
+                return EXACT_AMOUNT;
+            }
+        }
+    }
+
     public static final class SmeltTarget {
         private String itemId;
         private int amount;
+        private SmeltGoalMode mode;
 
         public SmeltTarget(String itemId, int amount) {
+            this(itemId, amount, SmeltGoalMode.EXACT_AMOUNT);
+        }
+
+        public SmeltTarget(String itemId, int amount, SmeltGoalMode mode) {
             this.itemId = itemId;
             this.amount = amount;
+            this.mode = mode != null ? mode : SmeltGoalMode.EXACT_AMOUNT;
         }
 
         public String getItemId() {
@@ -86,6 +120,17 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         public void setAmount(int amount) {
             this.amount = amount;
         }
+
+        public SmeltGoalMode getMode() {
+            return mode;
+        }
+
+        public void setMode(SmeltGoalMode mode) {
+            this.mode = mode != null ? mode : SmeltGoalMode.EXACT_AMOUNT;
+        }
+    }
+
+    private record PlacementTarget(BlockPos placePos, BlockPos standPos) {
     }
 
     private State internalState = State.IDLE;
@@ -113,6 +158,8 @@ public class AutoSmeltNode extends AbstractPipelineNode {
     private boolean placedStationByUs = false;
     private BlockPos placedStationPos = null;
     private SmeltingUtils.StationType placedStationType = null;
+    private BlockPos plannedPlacementPos = null;
+    private BlockPos plannedPlacementStandPos = null;
 
     private AutoCraftNode furnaceCrafter = null;
 
@@ -192,7 +239,7 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         if (trimmed.isBlank()) {
             return;
         }
-        targets.add(new SmeltTarget(trimmed, 1));
+        targets.add(new SmeltTarget(trimmed, 1, SmeltGoalMode.EXACT_AMOUNT));
     }
 
     public void removeTarget(int index) {
@@ -210,6 +257,24 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             return;
         }
         targets.get(index).setAmount(normalizeAmount(amount));
+    }
+
+    public SmeltGoalMode getTargetMode(int index) {
+        if (index < 0 || index >= targets.size()) {
+            return SmeltGoalMode.EXACT_AMOUNT;
+        }
+        SmeltGoalMode mode = targets.get(index).getMode();
+        return mode != null ? mode : SmeltGoalMode.EXACT_AMOUNT;
+    }
+
+    public void setTargetMode(int index, SmeltGoalMode mode) {
+        if (index < 0 || index >= targets.size()) {
+            return;
+        }
+        targets.get(index).setMode(mode);
+        if (getTargetMode(index) == SmeltGoalMode.EXACT_AMOUNT) {
+            targets.get(index).setAmount(normalizeAmount(targets.get(index).getAmount()));
+        }
     }
 
     @Override
@@ -258,6 +323,7 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             case PREPARING_TARGET -> tickPreparingTarget(client);
             case SEARCHING_STATION -> tickSearchingStation(client);
             case TRAVELING -> tickTraveling(client);
+            case TRAVELING_TO_PLACEMENT -> tickTravelingToPlacement(client);
             case PLACING_STATION -> tickPlacingStation(client);
             case OPENING_STATION -> tickOpeningStation(client);
             case LOADING_INPUT -> tickLoadingInput(client);
@@ -293,7 +359,13 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             return;
         }
 
-        if (countInventoryItem(client, inputItemId) < getCurrentTargetAmount()) {
+        int availableInputCount = countInventoryItem(client, inputItemId);
+        if (isCurrentTargetAllMatchingInput()) {
+            if (availableInputCount <= 0) {
+                advanceToNextTarget(client, "No matching input left for " + describeItem(inputItemId));
+                return;
+            }
+        } else if (availableInputCount < getCurrentTargetAmount()) {
             handleTargetUnavailable(client, "Missing input items for " + describeItem(inputItemId));
             return;
         }
@@ -415,12 +487,26 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             return;
         }
 
-        BlockPos placementPos = findPlacementPos(client);
-        if (placementPos == null) {
+        PlacementTarget placementTarget = getPlacementTarget(client);
+        if (placementTarget == null) {
             handleTargetUnavailable(client, "No valid spot to place " + currentCandidate.stationType().getLabel());
             return;
         }
 
+        double distSq = client.player.getPos().squaredDistanceTo(Vec3d.ofCenter(placementTarget.standPos()));
+        if (distSq > 9.0) {
+            plannedPlacementPos = placementTarget.placePos().toImmutable();
+            plannedPlacementStandPos = placementTarget.standPos().toImmutable();
+            internalState = State.TRAVELING_TO_PLACEMENT;
+            stateTicks = 0;
+            BaritoneAPI.getProvider().getPrimaryBaritone()
+                .getCustomGoalProcess()
+                .setGoalAndPath(new GoalNear(plannedPlacementStandPos, 1));
+            setStatus(NodeStatus.RUNNING, "Moving to a clear spot for " + currentCandidate.stationType().getLabel() + "...");
+            return;
+        }
+
+        BlockPos placementPos = placementTarget.placePos();
         BlockHitResult hit = new BlockHitResult(Vec3d.ofCenter(placementPos.down()), Direction.UP, placementPos.down(), false);
         client.interactionManager.interactBlock(client.player, Hand.MAIN_HAND, hit);
         client.player.swingHand(Hand.MAIN_HAND);
@@ -429,10 +515,41 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         placedStationPos = stationPos.toImmutable();
         placedStationByUs = true;
         placedStationType = currentCandidate.stationType();
+        plannedPlacementPos = null;
+        plannedPlacementStandPos = null;
         internalState = State.OPENING_STATION;
         stateTicks = 0;
         stationOpenAttempts = 0;
         setStatus(NodeStatus.RUNNING, "Placed " + currentCandidate.stationType().getLabel() + ", opening...");
+    }
+
+    private void tickTravelingToPlacement(MinecraftClient client) {
+        PlacementTarget placementTarget = getPlacementTarget(client);
+        if (placementTarget == null) {
+            plannedPlacementPos = null;
+            plannedPlacementStandPos = null;
+            internalState = State.PLACING_STATION;
+            stateTicks = 0;
+            return;
+        }
+
+        plannedPlacementPos = placementTarget.placePos().toImmutable();
+        plannedPlacementStandPos = placementTarget.standPos().toImmutable();
+        double distSq = client.player.getPos().squaredDistanceTo(Vec3d.ofCenter(plannedPlacementStandPos));
+        if (distSq <= 9.0) {
+            BaritoneAPI.getProvider().getPrimaryBaritone().getPathingBehavior().cancelEverything();
+            internalState = State.PLACING_STATION;
+            stateTicks = 0;
+            setStatus(NodeStatus.RUNNING, "Found a clear placement spot...");
+            return;
+        }
+
+        if (!BaritoneAPI.getProvider().getPrimaryBaritone().getPathingBehavior().isPathing() || stateTicks % 20 == 0) {
+            BaritoneAPI.getProvider().getPrimaryBaritone()
+                .getCustomGoalProcess()
+                .setGoalAndPath(new GoalNear(plannedPlacementStandPos, 1));
+        }
+        setStatus(NodeStatus.RUNNING, "Moving to a clear spot for " + currentCandidate.stationType().getLabel() + "...");
     }
 
     private void tickOpeningStation(MinecraftClient client) {
@@ -499,7 +616,7 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             return;
         }
 
-        if (processedInputCount >= getCurrentTargetAmount()) {
+        if (isCurrentTargetExactAmount() && processedInputCount >= getCurrentTargetAmount()) {
             finishCurrentTarget(client);
             return;
         }
@@ -518,9 +635,16 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             return;
         }
 
-        int inventoryIndex = findInventorySlotForInput(client, targetItemId, getCurrentTargetAmount() - processedInputCount);
+        int requiredInputAmount = isCurrentTargetExactAmount()
+            ? Math.max(1, getCurrentTargetAmount() - processedInputCount)
+            : 1;
+        int inventoryIndex = findInventorySlotForInput(client, targetItemId, requiredInputAmount);
         if (inventoryIndex == -1) {
-            handleTargetUnavailable(client, "Missing input items for " + describeItem(targetItemId));
+            if (isCurrentTargetAllMatchingInput() && !hasMoreMatchingInput(client)) {
+                finishCurrentTarget(client);
+            } else {
+                handleTargetUnavailable(client, "Missing input items for " + describeItem(targetItemId));
+            }
             return;
         }
 
@@ -597,7 +721,7 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             return;
         }
 
-        if (processedInputCount >= getCurrentTargetAmount()) {
+        if (isCurrentTargetExactAmount() && processedInputCount >= getCurrentTargetAmount()) {
             finishCurrentTarget(client);
             return;
         }
@@ -606,6 +730,10 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         Slot fuelSlot = handler.slots.get(1);
 
         if (inputSlot.getStack().isEmpty()) {
+            if (isCurrentTargetAllMatchingInput() && !hasMoreMatchingInput(client)) {
+                finishCurrentTarget(client);
+                return;
+            }
             internalState = State.LOADING_INPUT;
             stateTicks = 0;
             idleTicks = 0;
@@ -625,12 +753,19 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             return;
         }
 
-        int remaining = Math.max(0, getCurrentTargetAmount() - processedInputCount);
         int progressPercent = Math.min(100, Math.max(0, Math.round(handler.getCookProgress() * 100.0F)));
-        setStatus(
-            NodeStatus.RUNNING,
-            "Smelting " + describeItem(getCurrentTargetItemId()) + " (" + remaining + " left, " + progressPercent + "%)"
-        );
+        if (isCurrentTargetExactAmount()) {
+            int remaining = Math.max(0, getCurrentTargetAmount() - processedInputCount);
+            setStatus(
+                NodeStatus.RUNNING,
+                "Smelting " + describeItem(getCurrentTargetItemId()) + " (" + remaining + " left, " + progressPercent + "%)"
+            );
+        } else {
+            setStatus(
+                NodeStatus.RUNNING,
+                "Smelting all matching " + describeItem(getCurrentTargetItemId()) + " (" + progressPercent + "%)"
+            );
+        }
     }
 
     private void tickTakingOutput(MinecraftClient client) {
@@ -670,13 +805,13 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         }
 
         collectedOutputCount += movedCount;
-        processedInputCount = Math.min(
-            getCurrentTargetAmount(),
-            collectedOutputCount / Math.max(1, currentCandidate.outputCount())
-        );
+        int totalProcessed = collectedOutputCount / Math.max(1, currentCandidate.outputCount());
+        processedInputCount = isCurrentTargetExactAmount()
+            ? Math.min(getCurrentTargetAmount(), totalProcessed)
+            : totalProcessed;
         idleTicks = 0;
 
-        if (processedInputCount >= getCurrentTargetAmount()) {
+        if (isCurrentTargetExactAmount() && processedInputCount >= getCurrentTargetAmount()) {
             finishCurrentTarget(client);
             return;
         }
@@ -765,7 +900,7 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             if (!SmeltingUtils.hasEnoughFuel(
                 client,
                 candidate,
-                getCurrentTargetAmount(),
+                getFuelPlanningAmount(),
                 fuelMode,
                 preferredFuelItems,
                 exactFuelItemId
@@ -938,7 +1073,7 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         List<Integer> fallbackMatches = new ArrayList<>();
         int requiredTicks = SmeltingUtils.requiredBurnTicks(
             currentCandidate,
-            Math.max(1, getCurrentTargetAmount() - processedInputCount)
+            getFuelPlanningAmount()
         );
 
         for (int i = 0; i < client.player.getInventory().size(); i++) {
@@ -1003,18 +1138,93 @@ public class AutoSmeltNode extends AbstractPipelineNode {
     }
 
     private BlockPos findPlacementPos(MinecraftClient client) {
+        PlacementTarget placementTarget = getPlacementTarget(client);
+        return placementTarget != null ? placementTarget.placePos() : null;
+    }
+
+    private PlacementTarget getPlacementTarget(MinecraftClient client) {
+        if (client == null || client.player == null || client.world == null) {
+            return null;
+        }
+
+        if (plannedPlacementPos != null
+            && plannedPlacementStandPos != null
+            && isValidPlacementPos(client, plannedPlacementPos)
+            && canStandAt(client, plannedPlacementStandPos)) {
+            return new PlacementTarget(plannedPlacementPos, plannedPlacementStandPos);
+        }
+
         BlockPos playerPos = client.player.getBlockPos();
-        for (int y = -1; y <= 1; y++) {
-            for (Direction dir : Direction.Type.HORIZONTAL) {
-                BlockPos pos = playerPos.offset(dir).up(y);
-                if (client.world.getBlockState(pos).isReplaceable()
-                    && client.world.getFluidState(pos).isEmpty()
-                    && client.world.getBlockState(pos.down()).isSolidBlock(client.world, pos.down())) {
-                    return pos;
+        PlacementTarget best = null;
+        double bestDistSq = Double.MAX_VALUE;
+
+        for (int y = -2; y <= 2; y++) {
+            for (int dx = -PLACEMENT_SEARCH_RADIUS; dx <= PLACEMENT_SEARCH_RADIUS; dx++) {
+                for (int dz = -PLACEMENT_SEARCH_RADIUS; dz <= PLACEMENT_SEARCH_RADIUS; dz++) {
+                    BlockPos placePos = playerPos.add(dx, y, dz);
+                    if (!isValidPlacementPos(client, placePos)) {
+                        continue;
+                    }
+
+                    BlockPos standPos = findPlacementStandPos(client, placePos);
+                    if (standPos == null) {
+                        continue;
+                    }
+
+                    double distSq = client.player.getPos().squaredDistanceTo(Vec3d.ofCenter(standPos));
+                    if (distSq < bestDistSq) {
+                        bestDistSq = distSq;
+                        best = new PlacementTarget(placePos.toImmutable(), standPos.toImmutable());
+                    }
                 }
             }
         }
-        return null;
+
+        return best;
+    }
+
+    private BlockPos findPlacementStandPos(MinecraftClient client, BlockPos placePos) {
+        if (client == null || placePos == null) {
+            return null;
+        }
+
+        BlockPos best = null;
+        double bestDistSq = Double.MAX_VALUE;
+        for (int y = -1; y <= 1; y++) {
+            for (Direction dir : Direction.Type.HORIZONTAL) {
+                BlockPos standPos = placePos.offset(dir).up(y);
+                if (!canStandAt(client, standPos)) {
+                    continue;
+                }
+
+                double distSq = client.player.getPos().squaredDistanceTo(Vec3d.ofCenter(standPos));
+                if (distSq < bestDistSq) {
+                    bestDistSq = distSq;
+                    best = standPos.toImmutable();
+                }
+            }
+        }
+        return best;
+    }
+
+    private boolean isValidPlacementPos(MinecraftClient client, BlockPos pos) {
+        return client != null
+            && client.world != null
+            && pos != null
+            && client.world.getBlockState(pos).isReplaceable()
+            && client.world.getFluidState(pos).isEmpty()
+            && client.world.getBlockState(pos.down()).isSolidBlock(client.world, pos.down());
+    }
+
+    private boolean canStandAt(MinecraftClient client, BlockPos pos) {
+        if (client == null || client.world == null || pos == null) {
+            return false;
+        }
+        return client.world.getBlockState(pos).isReplaceable()
+            && client.world.getFluidState(pos).isEmpty()
+            && client.world.getBlockState(pos.up()).isReplaceable()
+            && client.world.getFluidState(pos.up()).isEmpty()
+            && client.world.getBlockState(pos.down()).isSolidBlock(client.world, pos.down());
     }
 
     private int findPlayerInventorySlotId(ScreenHandler handler, int inventoryIndex) {
@@ -1152,11 +1362,35 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         return target != null ? normalizeAmount(target.getAmount()) : 1;
     }
 
+    private SmeltGoalMode getCurrentTargetMode() {
+        SmeltTarget target = getCurrentTarget();
+        return target != null && target.getMode() != null ? target.getMode() : SmeltGoalMode.EXACT_AMOUNT;
+    }
+
+    private boolean isCurrentTargetExactAmount() {
+        return getCurrentTargetMode() == SmeltGoalMode.EXACT_AMOUNT;
+    }
+
+    private boolean isCurrentTargetAllMatchingInput() {
+        return getCurrentTargetMode() == SmeltGoalMode.ALL_MATCHING_INPUT;
+    }
+
     private SmeltTarget getCurrentTarget() {
         if (currentTargetIndex < 0 || currentTargetIndex >= targets.size()) {
             return null;
         }
         return targets.get(currentTargetIndex);
+    }
+
+    private boolean hasMoreMatchingInput(MinecraftClient client) {
+        return countInventoryItem(client, getCurrentTargetItemId()) > 0;
+    }
+
+    private int getFuelPlanningAmount() {
+        if (isCurrentTargetAllMatchingInput()) {
+            return 1;
+        }
+        return Math.max(1, getCurrentTargetAmount() - processedInputCount);
     }
 
     private String describeItem(String itemId) {
@@ -1201,6 +1435,8 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         processedInputCount = 0;
         collectedOutputCount = 0;
         stationPos = null;
+        plannedPlacementPos = null;
+        plannedPlacementStandPos = null;
         stationOpenAttempts = 0;
         idleTicks = 0;
         internalState = State.PREPARING_TARGET;
@@ -1267,6 +1503,8 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             furnaceCrafter.onStop(client);
             furnaceCrafter = null;
         }
+        plannedPlacementPos = null;
+        plannedPlacementStandPos = null;
         BaritoneAPI.getProvider().getPrimaryBaritone().getPathingBehavior().cancelEverything();
         BotManagerMod.getInputLockManager().release(this);
         internalState = State.IDLE;
@@ -1285,6 +1523,8 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         currentCandidate = null;
         currentCandidateIndex = -1;
         stationPos = null;
+        plannedPlacementPos = null;
+        plannedPlacementStandPos = null;
         clearPlacedStationState();
         if (furnaceCrafter != null) {
             furnaceCrafter.reset();
@@ -1314,7 +1554,8 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             }
             serializedTargets.add(Map.of(
                 "itemId", target.getItemId(),
-                "amount", normalizeAmount(target.getAmount())
+                "amount", normalizeSerializedAmount(target),
+                "mode", serializeGoalMode(target)
             ));
         }
         data.put("targets", serializedTargets);
@@ -1356,13 +1597,38 @@ public class AutoSmeltNode extends AbstractPipelineNode {
                 if (itemId.isBlank()) {
                     continue;
                 }
-                int amount = normalizeAmount(readInt(converted, "amount", readInt(converted, "count", 1)));
-                parsed.add(new SmeltTarget(itemId, amount));
+                int rawAmount = readInt(converted, "amount", readInt(converted, "count", 1));
+                SmeltGoalMode mode = converted.containsKey("mode")
+                    ? SmeltGoalMode.fromString(readString(converted, "mode", SmeltGoalMode.EXACT_AMOUNT.name()))
+                    : SmeltGoalMode.EXACT_AMOUNT;
+                parsed.add(new SmeltTarget(itemId, defaultAmountForMode(mode, rawAmount), mode));
             } else if (entry instanceof String itemId && !itemId.isBlank()) {
-                parsed.add(new SmeltTarget(itemId, 1));
+                parsed.add(new SmeltTarget(itemId, 1, SmeltGoalMode.EXACT_AMOUNT));
             }
         }
         return parsed;
+    }
+
+    private int normalizeSerializedAmount(SmeltTarget target) {
+        if (target == null) {
+            return 1;
+        }
+        if ((target.getMode() != null ? target.getMode() : SmeltGoalMode.EXACT_AMOUNT) == SmeltGoalMode.ALL_MATCHING_INPUT) {
+            return 1;
+        }
+        return normalizeAmount(target.getAmount());
+    }
+
+    private String serializeGoalMode(SmeltTarget target) {
+        SmeltGoalMode mode = target != null && target.getMode() != null ? target.getMode() : SmeltGoalMode.EXACT_AMOUNT;
+        return mode.name();
+    }
+
+    private int defaultAmountForMode(SmeltGoalMode mode, int rawAmount) {
+        if (mode == SmeltGoalMode.ALL_MATCHING_INPUT) {
+            return 1;
+        }
+        return normalizeAmount(rawAmount);
     }
 
     private List<String> parseStringList(Object rawValue) {

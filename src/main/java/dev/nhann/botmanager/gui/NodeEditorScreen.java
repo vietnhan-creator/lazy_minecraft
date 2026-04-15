@@ -2,6 +2,8 @@ package dev.nhann.botmanager.gui;
 
 import dev.nhann.botmanager.BotManagerMod;
 import dev.nhann.botmanager.config.ConfigManager;
+import dev.nhann.botmanager.config.PipelineProfile;
+import dev.nhann.botmanager.config.PipelineProfileRegistry;
 import dev.nhann.botmanager.nodes.AbstractPipelineNode;
 import dev.nhann.botmanager.nodes.AutoCraftNode;
 import dev.nhann.botmanager.nodes.AutoSmeltNode;
@@ -13,6 +15,7 @@ import dev.nhann.botmanager.nodes.PipelineNode;
 import dev.nhann.botmanager.orchestrator.HistoryManager;
 import dev.nhann.botmanager.orchestrator.PipelineGraph;
 import java.util.Arrays;
+import java.util.HashMap;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.text.Text;
@@ -23,6 +26,24 @@ import java.util.List;
 import java.util.Map;
 
 public class NodeEditorScreen extends Screen {
+    private static final int TOOLBAR_X = 10;
+    private static final int TOOLBAR_Y = 10;
+    private static final int TOOLBAR_BUTTON_H = 20;
+    private static final int TOOLBAR_SMALL_BUTTON_W = 45;
+    private static final int TOOLBAR_PROFILES_BUTTON_W = 70;
+    private static final int TOOLBAR_GAP = 5;
+
+    private static final int PROFILE_MODAL_W = 460;
+    private static final int PROFILE_MODAL_H = 300;
+    private static final int PROFILE_LIST_H = 178;
+    private static final int PROFILE_ROW_H = 38;
+    private static final int PROFILE_ROW_GAP = 4;
+    private static final int PROFILE_BUTTON_H = 20;
+    private static final int PROFILE_LIST_PADDING = 6;
+    private static final int PROFILE_LOAD_W = 44;
+    private static final int PROFILE_RENAME_W = 56;
+    private static final int PROFILE_DELETE_W = 50;
+
     private final Screen parent;
     private final PipelineGraph graph;
     private final HistoryManager historyMan = new HistoryManager();
@@ -56,17 +77,47 @@ public class NodeEditorScreen extends Screen {
     private String focusBuffer = "";
     private int listH = 180 - 45;
     
-    private java.util.Map<PipelineNode, Integer> cachedSequenceMap = new java.util.HashMap<>();
+    private boolean showingProfileModal = false;
+    private float profileScrollOffset = 0;
+    private boolean newProfileNameFocused = true;
+    private String newProfileName = "";
+    private String renamingProfileId = null;
+    private String renamingProfileValue = "";
+
+    private Map<PipelineNode, Integer> cachedSequenceMap = new HashMap<>();
+
+    private record ProfileModalLayout(
+        int x,
+        int y,
+        int width,
+        int height,
+        GuiRenderer.Rect closeRect,
+        GuiRenderer.Rect newNameRect,
+        GuiRenderer.Rect createRect,
+        GuiRenderer.Rect listRect
+    ) {
+    }
+
+    private record ProfileRowLayout(
+        GuiRenderer.Rect rowRect,
+        GuiRenderer.Rect nameRect,
+        GuiRenderer.Rect loadRect,
+        GuiRenderer.Rect renameRect,
+        GuiRenderer.Rect deleteRect
+    ) {
+    }
+
+    private record ActiveProfileToolbarLayout(
+        GuiRenderer.Rect labelRect,
+        GuiRenderer.Rect saveRect
+    ) {
+    }
 
     private void refreshSequenceMap() {
         this.cachedSequenceMap = graph.getSequenceMap();
     }
 
-    public NodeEditorScreen(Screen parent) {
-        super(Text.literal("Action Pipeline Editor"));
-        this.parent = parent;
-        this.graph = BotManagerMod.getOrchestrator().getGraph();
-        
+    private void normalizeDefaultNodePositions() {
         List<PipelineNode> nodes = graph.getNodes();
         for (int i = 0; i < nodes.size(); i++) {
             if (nodes.get(i) instanceof AbstractPipelineNode abs) {
@@ -75,6 +126,196 @@ public class NodeEditorScreen extends Screen {
                 }
             }
         }
+    }
+
+    private GuiRenderer.Rect getClearRect() {
+        return new GuiRenderer.Rect(TOOLBAR_X, TOOLBAR_Y, TOOLBAR_SMALL_BUTTON_W, TOOLBAR_BUTTON_H);
+    }
+
+    private GuiRenderer.Rect getUndoRect() {
+        return new GuiRenderer.Rect(
+            TOOLBAR_X + TOOLBAR_SMALL_BUTTON_W + TOOLBAR_GAP,
+            TOOLBAR_Y,
+            TOOLBAR_SMALL_BUTTON_W,
+            TOOLBAR_BUTTON_H
+        );
+    }
+
+    private GuiRenderer.Rect getRedoRect() {
+        return new GuiRenderer.Rect(
+            TOOLBAR_X + (TOOLBAR_SMALL_BUTTON_W + TOOLBAR_GAP) * 2,
+            TOOLBAR_Y,
+            TOOLBAR_SMALL_BUTTON_W,
+            TOOLBAR_BUTTON_H
+        );
+    }
+
+    private GuiRenderer.Rect getProfilesRect() {
+        return new GuiRenderer.Rect(
+            TOOLBAR_X + (TOOLBAR_SMALL_BUTTON_W + TOOLBAR_GAP) * 3,
+            TOOLBAR_Y,
+            TOOLBAR_PROFILES_BUTTON_W,
+            TOOLBAR_BUTTON_H
+        );
+    }
+
+    private ActiveProfileToolbarLayout getActiveProfileToolbarLayout(PipelineProfile profile) {
+        if (profile == null || textRenderer == null) {
+            return null;
+        }
+
+        int startX = getProfilesRect().right() + 10;
+        int saveW = 48;
+        int availableLabelW = width - startX - TOOLBAR_GAP - saveW - 10;
+        if (availableLabelW < 90) {
+            return null;
+        }
+
+        String label = "Editing: " + profile.getName();
+        int labelW = Math.min(Math.max(140, textRenderer.getWidth(label) + 16), availableLabelW);
+        GuiRenderer.Rect labelRect = new GuiRenderer.Rect(startX, TOOLBAR_Y, labelW, TOOLBAR_BUTTON_H);
+        GuiRenderer.Rect saveRect = new GuiRenderer.Rect(labelRect.right() + TOOLBAR_GAP, TOOLBAR_Y, saveW, TOOLBAR_BUTTON_H);
+        return new ActiveProfileToolbarLayout(labelRect, saveRect);
+    }
+
+    private ProfileModalLayout getProfileModalLayout() {
+        int mx = (width - PROFILE_MODAL_W) / 2;
+        int my = (height - PROFILE_MODAL_H) / 2;
+        GuiRenderer.Rect closeRect = new GuiRenderer.Rect(mx + PROFILE_MODAL_W - 24, my + 8, 16, 16);
+        GuiRenderer.Rect newNameRect = new GuiRenderer.Rect(mx + 12, my + 44, PROFILE_MODAL_W - 118, 20);
+        GuiRenderer.Rect createRect = new GuiRenderer.Rect(mx + PROFILE_MODAL_W - 94, my + 44, 82, 20);
+        GuiRenderer.Rect listRect = new GuiRenderer.Rect(mx + 12, my + 76, PROFILE_MODAL_W - 24, PROFILE_LIST_H);
+        return new ProfileModalLayout(mx, my, PROFILE_MODAL_W, PROFILE_MODAL_H, closeRect, newNameRect, createRect, listRect);
+    }
+
+    private ProfileRowLayout getProfileRowLayout(ProfileModalLayout layout, int rowY) {
+        int rowX = layout.listRect().x() + PROFILE_LIST_PADDING;
+        int rowW = layout.listRect().width() - PROFILE_LIST_PADDING * 2;
+        GuiRenderer.Rect rowRect = new GuiRenderer.Rect(rowX, rowY, rowW, PROFILE_ROW_H);
+
+        int buttonsY = rowY + (PROFILE_ROW_H - PROFILE_BUTTON_H) / 2;
+        int deleteX = rowRect.right() - 8 - PROFILE_DELETE_W;
+        int renameX = deleteX - TOOLBAR_GAP - PROFILE_RENAME_W;
+        int loadX = renameX - TOOLBAR_GAP - PROFILE_LOAD_W;
+
+        GuiRenderer.Rect loadRect = new GuiRenderer.Rect(loadX, buttonsY, PROFILE_LOAD_W, PROFILE_BUTTON_H);
+        GuiRenderer.Rect renameRect = new GuiRenderer.Rect(renameX, buttonsY, PROFILE_RENAME_W, PROFILE_BUTTON_H);
+        GuiRenderer.Rect deleteRect = new GuiRenderer.Rect(deleteX, buttonsY, PROFILE_DELETE_W, PROFILE_BUTTON_H);
+        GuiRenderer.Rect nameRect = new GuiRenderer.Rect(rowX + 8, rowY + 6, loadX - rowX - 16, 20);
+
+        return new ProfileRowLayout(rowRect, nameRect, loadRect, renameRect, deleteRect);
+    }
+
+    private void openProfileModal() {
+        showingProfileModal = true;
+        profileScrollOffset = 0;
+        newProfileNameFocused = true;
+        renamingProfileId = null;
+        renamingProfileValue = "";
+    }
+
+    private void closeProfileModal() {
+        commitProfileRename();
+        showingProfileModal = false;
+        newProfileNameFocused = false;
+    }
+
+    private void startProfileRename(PipelineProfile profile) {
+        if (profile == null) {
+            return;
+        }
+        commitProfileRename();
+        renamingProfileId = profile.getId();
+        renamingProfileValue = profile.getName();
+        newProfileNameFocused = false;
+    }
+
+    private void commitProfileRename() {
+        if (renamingProfileId == null) {
+            return;
+        }
+        PipelineProfileRegistry.rename(renamingProfileId, renamingProfileValue);
+        renamingProfileId = null;
+        renamingProfileValue = "";
+    }
+
+    private void createNewProfileFromCurrent() {
+        PipelineProfileRegistry.saveCurrentAsNew(newProfileName, BotManagerMod.getOrchestrator());
+        newProfileName = "";
+        newProfileNameFocused = true;
+        profileScrollOffset = 0;
+        closeProfileModal();
+    }
+
+    private void saveCurrentToProfile(String id) {
+        PipelineProfileRegistry.overwriteFromCurrent(id, BotManagerMod.getOrchestrator());
+    }
+
+    private void loadProfile(String id) {
+        if (client == null) {
+            return;
+        }
+
+        commitFocusBuffer();
+        commitProfileRename();
+        historyMan.push(graph.captureSnapshot());
+
+        if (BotManagerMod.getOrchestrator().isRunning()) {
+            BotManagerMod.getOrchestrator().stop(client);
+        }
+
+        if (PipelineProfileRegistry.loadInto(id, BotManagerMod.getOrchestrator())) {
+            normalizeDefaultNodePositions();
+            refreshSequenceMap();
+            selectedNode = null;
+            draggingNode = false;
+            linking = false;
+            linkingSource = null;
+            historyMan.push(graph.captureSnapshot());
+            ConfigManager.markDirty();
+            closeProfileModal();
+        }
+    }
+
+    private void pasteIntoFocusedProfileField() {
+        if (client == null || client.keyboard == null) {
+            return;
+        }
+
+        String clipboard = client.keyboard.getClipboard();
+        if (clipboard == null || clipboard.isEmpty()) {
+            return;
+        }
+
+        if (renamingProfileId != null) {
+            renamingProfileValue = appendProfileText(renamingProfileValue, clipboard, 180);
+        } else if (newProfileNameFocused) {
+            newProfileName = appendProfileText(newProfileName, clipboard, 270);
+        }
+    }
+
+    private String appendProfileText(String base, String addition, int maxWidth) {
+        StringBuilder builder = new StringBuilder(base);
+        for (int i = 0; i < addition.length(); i++) {
+            char chr = addition.charAt(i);
+            if (Character.isISOControl(chr)) {
+                continue;
+            }
+            String next = builder.toString() + chr;
+            if (textRenderer.getWidth(next) > maxWidth) {
+                break;
+            }
+            builder.append(chr);
+        }
+        return builder.toString();
+    }
+
+    public NodeEditorScreen(Screen parent) {
+        super(Text.literal("Action Pipeline Editor"));
+        this.parent = parent;
+        this.graph = BotManagerMod.getOrchestrator().getGraph();
+
+        normalizeDefaultNodePositions();
         historyMan.push(graph.captureSnapshot());
     }
 
@@ -90,6 +331,7 @@ public class NodeEditorScreen extends Screen {
     @Override
     public void close() {
         commitFocusBuffer();
+        commitProfileRename();
         ConfigManager.saveNow(BotManagerMod.getOrchestrator());
         client.setScreen(parent);
     }
@@ -153,20 +395,221 @@ public class NodeEditorScreen extends Screen {
             renderConfirmOverlay(context, mouseX, mouseY);
         }
 
+        if (showingProfileModal) {
+            renderProfileModal(context, mouseX, mouseY);
+        }
+
         context.drawText(textRenderer, "LMB: Drag | Shift+LMB: Link | RMB: Menu | Ctrl+Z/Y: History", 10, height - 20, GuiColors.TEXT_MUTED, false);
     }
 
     private void renderToolbar(DrawContext context, int mouseX, int mouseY) {
-        int tx = 10, ty = 10;
-        int bw = 45;
-        
-        GuiRenderer.Rect clearRect = new GuiRenderer.Rect(tx, ty, bw, 20);
-        GuiRenderer.Rect undoRect = new GuiRenderer.Rect(tx + bw + 5, ty, bw, 20);
-        GuiRenderer.Rect redoRect = new GuiRenderer.Rect(tx + (bw + 5) * 2, ty, bw, 20);
-        
+        GuiRenderer.Rect clearRect = getClearRect();
+        GuiRenderer.Rect undoRect = getUndoRect();
+        GuiRenderer.Rect redoRect = getRedoRect();
+        GuiRenderer.Rect profilesRect = getProfilesRect();
+        PipelineProfile activeProfile = PipelineProfileRegistry.getActive();
+
         GuiRenderer.drawButton(context, textRenderer, clearRect, "Clear", false, clearRect.contains(mouseX, mouseY));
         GuiRenderer.drawButton(context, textRenderer, undoRect, "Undo", false, historyMan.canUndo() && undoRect.contains(mouseX, mouseY));
         GuiRenderer.drawButton(context, textRenderer, redoRect, "Redo", false, historyMan.canRedo() && redoRect.contains(mouseX, mouseY));
+        GuiRenderer.drawButton(context, textRenderer, profilesRect, "Profiles", showingProfileModal, profilesRect.contains(mouseX, mouseY));
+
+        if (activeProfile != null) {
+            renderActiveProfileToolbar(context, mouseX, mouseY, activeProfile);
+        }
+    }
+
+    private void renderActiveProfileToolbar(DrawContext context, int mouseX, int mouseY, PipelineProfile activeProfile) {
+        ActiveProfileToolbarLayout layout = getActiveProfileToolbarLayout(activeProfile);
+        if (layout == null) {
+            return;
+        }
+
+        String label = "Editing: " + activeProfile.getName();
+        context.fill(
+            layout.labelRect().x(),
+            layout.labelRect().y(),
+            layout.labelRect().right(),
+            layout.labelRect().bottom(),
+            GuiColors.ACCENT_DIM
+        );
+        GuiRenderer.drawOutline(
+            context,
+            layout.labelRect().x(),
+            layout.labelRect().y(),
+            layout.labelRect().width(),
+            layout.labelRect().height(),
+            GuiColors.ACCENT
+        );
+        GuiRenderer.drawTextWithClipping(
+            context,
+            textRenderer,
+            label,
+            layout.labelRect().x() + 6,
+            layout.labelRect().y() + 6,
+            layout.labelRect().width() - 12,
+            GuiColors.TEXT
+        );
+        GuiRenderer.drawButton(context, textRenderer, layout.saveRect(), "Save", false, layout.saveRect().contains(mouseX, mouseY));
+    }
+
+    private void renderProfileModal(DrawContext context, int mouseX, int mouseY) {
+        context.fill(0, 0, width, height, 0x88000000);
+
+        ProfileModalLayout layout = getProfileModalLayout();
+        GuiRenderer.drawPanel(context, layout.x(), layout.y(), layout.width(), layout.height());
+        GuiRenderer.drawOutline(context, layout.x(), layout.y(), layout.width(), layout.height(), GuiColors.ACCENT);
+
+        context.drawText(textRenderer, "Pipeline Profiles", layout.x() + 12, layout.y() + 10, GuiColors.ACCENT, false);
+        boolean closeHovered = layout.closeRect().contains(mouseX, mouseY);
+        context.drawText(textRenderer, "X", layout.closeRect().x() + 4, layout.closeRect().y() + 4, closeHovered ? GuiColors.ERROR : GuiColors.TEXT_MUTED, false);
+
+        String summary = "Current canvas: " + graph.getNodes().size() + " nodes, " + graph.getConnections().size() + " links";
+        context.drawText(textRenderer, summary, layout.x() + 12, layout.y() + 28, GuiColors.TEXT_MUTED, false);
+
+        drawProfileTextField(
+            context,
+            layout.newNameRect(),
+            newProfileName,
+            newProfileNameFocused && renamingProfileId == null,
+            "New profile name"
+        );
+        GuiRenderer.drawButton(
+            context,
+            textRenderer,
+            layout.createRect(),
+            "Create",
+            false,
+            layout.createRect().contains(mouseX, mouseY)
+        );
+
+        GuiRenderer.drawPanel(context, layout.listRect().x(), layout.listRect().y(), layout.listRect().width(), layout.listRect().height());
+
+        List<PipelineProfile> profiles = PipelineProfileRegistry.getAll();
+        int contentHeight = profiles.isEmpty()
+            ? 0
+            : PROFILE_LIST_PADDING * 2 + profiles.size() * PROFILE_ROW_H + Math.max(0, profiles.size() - 1) * PROFILE_ROW_GAP;
+        int maxScroll = Math.max(0, contentHeight - layout.listRect().height() + 2);
+        profileScrollOffset = MathHelper.clamp(profileScrollOffset, 0, maxScroll);
+
+        context.enableScissor(
+            layout.listRect().x() + 1,
+            layout.listRect().y() + 1,
+            layout.listRect().right() - 1,
+            layout.listRect().bottom() - 1
+        );
+
+        if (profiles.isEmpty()) {
+            context.drawText(
+                textRenderer,
+                "No saved profiles yet. Create one from the current canvas.",
+                layout.listRect().x() + 12,
+                layout.listRect().y() + 12,
+                GuiColors.TEXT_MUTED,
+                false
+            );
+        } else {
+            int rowY = layout.listRect().y() + PROFILE_LIST_PADDING - (int) profileScrollOffset;
+            for (PipelineProfile profile : profiles) {
+                renderProfileRow(context, mouseX, mouseY, layout, profile, rowY);
+                rowY += PROFILE_ROW_H + PROFILE_ROW_GAP;
+            }
+        }
+
+        context.disableScissor();
+
+        context.drawText(
+            textRenderer,
+            "Load a profile here, then use Save on the toolbar to update the profile you're editing.",
+            layout.x() + 12,
+            layout.y() + layout.height() - 24,
+            GuiColors.TEXT_MUTED,
+            false
+        );
+        context.drawText(
+            textRenderer,
+            "Enter saves focused text. Esc closes the profile window.",
+            layout.x() + 12,
+            layout.y() + layout.height() - 12,
+            GuiColors.TEXT_MUTED,
+            false
+        );
+    }
+
+    private void renderProfileRow(
+        DrawContext context,
+        int mouseX,
+        int mouseY,
+        ProfileModalLayout layout,
+        PipelineProfile profile,
+        int rowY
+    ) {
+        ProfileRowLayout rowLayout = getProfileRowLayout(layout, rowY);
+        boolean hovered = rowLayout.rowRect().contains(mouseX, mouseY);
+        boolean renaming = profile.getId().equals(renamingProfileId);
+        boolean active = profile.getId().equals(PipelineProfileRegistry.getActiveProfileId());
+        int borderColor = renaming || active ? GuiColors.ACCENT : hovered ? GuiColors.TEXT_MUTED : GuiColors.BORDER;
+
+        context.fill(
+            rowLayout.rowRect().x(),
+            rowLayout.rowRect().y(),
+            rowLayout.rowRect().right(),
+            rowLayout.rowRect().bottom(),
+            active ? GuiColors.ACCENT_DIM : hovered ? GuiColors.BG_LIGHT : GuiColors.BG
+        );
+        GuiRenderer.drawOutline(
+            context,
+            rowLayout.rowRect().x(),
+            rowLayout.rowRect().y(),
+            rowLayout.rowRect().width(),
+            rowLayout.rowRect().height(),
+            borderColor
+        );
+
+        if (renaming) {
+            drawProfileTextField(context, rowLayout.nameRect(), renamingProfileValue, true, "Profile name");
+        } else {
+            GuiRenderer.drawTextWithClipping(
+                context,
+                textRenderer,
+                profile.getName(),
+                rowLayout.nameRect().x(),
+                rowLayout.nameRect().y(),
+                rowLayout.nameRect().width(),
+                GuiColors.TEXT
+            );
+        }
+
+        String detail = (active ? "Active | " : "") + profile.getPipeline().size() + " nodes | " + profile.getPipelineConnections().size() + " links";
+        context.drawText(textRenderer, detail, rowLayout.nameRect().x(), rowLayout.rowRect().y() + 22, GuiColors.TEXT_MUTED, false);
+
+        GuiRenderer.drawButton(context, textRenderer, rowLayout.loadRect(), "Load", false, rowLayout.loadRect().contains(mouseX, mouseY));
+        GuiRenderer.drawButton(
+            context,
+            textRenderer,
+            rowLayout.renameRect(),
+            renaming ? "Done" : "Rename",
+            renaming,
+            rowLayout.renameRect().contains(mouseX, mouseY)
+        );
+        GuiRenderer.drawButton(context, textRenderer, rowLayout.deleteRect(), "Delete", false, rowLayout.deleteRect().contains(mouseX, mouseY));
+    }
+
+    private void drawProfileTextField(DrawContext context, GuiRenderer.Rect rect, String value, boolean focused, String placeholder) {
+        context.fill(rect.x(), rect.y(), rect.right(), rect.bottom(), focused ? GuiColors.ACCENT_DIM : GuiColors.BG);
+        GuiRenderer.drawOutline(context, rect.x(), rect.y(), rect.width(), rect.height(), focused ? GuiColors.ACCENT : GuiColors.BORDER);
+
+        String display = value;
+        int color = GuiColors.TEXT;
+        if (display.isEmpty() && !focused) {
+            display = placeholder;
+            color = GuiColors.TEXT_MUTED;
+        }
+        if (focused && (System.currentTimeMillis() / 500) % 2 == 0) {
+            display += "|";
+        }
+
+        GuiRenderer.drawTextWithClipping(context, textRenderer, display, rect.x() + 6, rect.y() + 6, rect.width() - 12, color);
     }
 
     private void renderConfirmOverlay(DrawContext context, int mouseX, int mouseY) {
@@ -391,6 +834,10 @@ public class NodeEditorScreen extends Screen {
 
     @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
+        if (showingProfileModal) {
+            return handleProfileModalClick(mouseX, mouseY, button);
+        }
+
         if (confirmingClear) {
             int mw = 160, mx = (width - mw) / 2, my = (height - 60) / 2;
             if (mouseX >= mx + 10 && mouseX < mx + 75 && mouseY >= my + 30 && mouseY < my + 50) {
@@ -445,10 +892,21 @@ public class NodeEditorScreen extends Screen {
         }
 
         // Toolbar
-        if (mouseY >= 10 && mouseY < 30) {
-            if (mouseX >= 10 && mouseX < 55) { confirmingClear = true; return true; }
-            if (historyMan.canUndo() && mouseX >= 60 && mouseX < 105) { graph.loadFromSnapshot(historyMan.undo()); refreshSequenceMap(); return true; }
-            if (historyMan.canRedo() && mouseX >= 110 && mouseX < 155) { graph.loadFromSnapshot(historyMan.redo()); refreshSequenceMap(); return true; }
+        GuiRenderer.Rect clearRect = getClearRect();
+        GuiRenderer.Rect undoRect = getUndoRect();
+        GuiRenderer.Rect redoRect = getRedoRect();
+        GuiRenderer.Rect profilesRect = getProfilesRect();
+        PipelineProfile activeProfile = PipelineProfileRegistry.getActive();
+        ActiveProfileToolbarLayout activeLayout = getActiveProfileToolbarLayout(activeProfile);
+        if (mouseY >= TOOLBAR_Y && mouseY < TOOLBAR_Y + TOOLBAR_BUTTON_H) {
+            if (clearRect.contains(mouseX, mouseY)) { confirmingClear = true; return true; }
+            if (historyMan.canUndo() && undoRect.contains(mouseX, mouseY)) { graph.loadFromSnapshot(historyMan.undo()); refreshSequenceMap(); return true; }
+            if (historyMan.canRedo() && redoRect.contains(mouseX, mouseY)) { graph.loadFromSnapshot(historyMan.redo()); refreshSequenceMap(); return true; }
+            if (profilesRect.contains(mouseX, mouseY)) { openProfileModal(); return true; }
+            if (activeProfile != null && activeLayout != null && activeLayout.saveRect().contains(mouseX, mouseY)) {
+                saveCurrentToProfile(activeProfile.getId());
+                return true;
+            }
         }
 
         if (showAddMenu) {
@@ -510,6 +968,71 @@ public class NodeEditorScreen extends Screen {
         return super.mouseClicked(mouseX, mouseY, button);
     }
 
+    private boolean handleProfileModalClick(double mouseX, double mouseY, int button) {
+        if (button != 0) {
+            return true;
+        }
+
+        ProfileModalLayout layout = getProfileModalLayout();
+        boolean clickedRenameField = false;
+
+        if (layout.closeRect().contains(mouseX, mouseY)) {
+            closeProfileModal();
+            return true;
+        }
+
+        if (layout.newNameRect().contains(mouseX, mouseY)) {
+            commitProfileRename();
+            newProfileNameFocused = true;
+            return true;
+        }
+
+        if (layout.createRect().contains(mouseX, mouseY)) {
+            commitProfileRename();
+            createNewProfileFromCurrent();
+            return true;
+        }
+
+        newProfileNameFocused = false;
+
+        List<PipelineProfile> profiles = PipelineProfileRegistry.getAll();
+        int rowY = layout.listRect().y() + PROFILE_LIST_PADDING - (int) profileScrollOffset;
+        for (PipelineProfile profile : profiles) {
+            ProfileRowLayout rowLayout = getProfileRowLayout(layout, rowY);
+            if (rowLayout.loadRect().contains(mouseX, mouseY)) {
+                loadProfile(profile.getId());
+                return true;
+            }
+            if (rowLayout.renameRect().contains(mouseX, mouseY)) {
+                if (profile.getId().equals(renamingProfileId)) {
+                    commitProfileRename();
+                } else {
+                    startProfileRename(profile);
+                }
+                return true;
+            }
+            if (rowLayout.deleteRect().contains(mouseX, mouseY)) {
+                if (profile.getId().equals(renamingProfileId)) {
+                    renamingProfileId = null;
+                    renamingProfileValue = "";
+                }
+                PipelineProfileRegistry.remove(profile.getId());
+                profileScrollOffset = 0;
+                return true;
+            }
+            if (profile.getId().equals(renamingProfileId) && rowLayout.nameRect().contains(mouseX, mouseY)) {
+                clickedRenameField = true;
+                return true;
+            }
+            rowY += PROFILE_ROW_H + PROFILE_ROW_GAP;
+        }
+
+        if (renamingProfileId != null && !clickedRenameField) {
+            commitProfileRename();
+        }
+        return true;
+    }
+
     private void handleSettingClick(NodeSetting s) {
         if (s.kind() == NodeSetting.Kind.BOOLEAN) settingsNode.setSetting(s.key(), !(boolean)s.defaultValue());
         else if (s.kind() == NodeSetting.Kind.ENUM) {
@@ -542,6 +1065,17 @@ public class NodeEditorScreen extends Screen {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
+        if (showingProfileModal) {
+            ProfileModalLayout layout = getProfileModalLayout();
+            List<PipelineProfile> profiles = PipelineProfileRegistry.getAll();
+            int contentHeight = profiles.isEmpty()
+                ? 0
+                : PROFILE_LIST_PADDING * 2 + profiles.size() * PROFILE_ROW_H + Math.max(0, profiles.size() - 1) * PROFILE_ROW_GAP;
+            int maxScroll = Math.max(0, contentHeight - layout.listRect().height() + 2);
+            profileScrollOffset = MathHelper.clamp(profileScrollOffset - (float)verticalAmount * 18, 0, maxScroll);
+            return true;
+        }
+
         if (settingsNode != null) {
             scrollOffset = Math.max(0, scrollOffset - (float)verticalAmount * 22);
             return true;
@@ -552,6 +1086,21 @@ public class NodeEditorScreen extends Screen {
 
     @Override
     public boolean charTyped(char chr, int modifiers) {
+        if (showingProfileModal) {
+            if (Character.isISOControl(chr)) {
+                return true;
+            }
+            if (renamingProfileId != null) {
+                renamingProfileValue = appendProfileText(renamingProfileValue, Character.toString(chr), 180);
+                return true;
+            }
+            if (newProfileNameFocused) {
+                newProfileName = appendProfileText(newProfileName, Character.toString(chr), 270);
+                return true;
+            }
+            return true;
+        }
+
         if (focusedKey != null) {
             NodeSetting s = settingsNode.getSettings().stream().filter(n -> n.key().equals(focusedKey)).findFirst().orElse(null);
             if (s != null) {
@@ -565,6 +1114,48 @@ public class NodeEditorScreen extends Screen {
 
     @Override
     public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        if (showingProfileModal) {
+            if (hasControlDown() && keyCode == GLFW.GLFW_KEY_V) {
+                pasteIntoFocusedProfileField();
+                return true;
+            }
+            if (renamingProfileId != null) {
+                if (keyCode == GLFW.GLFW_KEY_BACKSPACE) {
+                    if (!renamingProfileValue.isEmpty()) {
+                        renamingProfileValue = renamingProfileValue.substring(0, renamingProfileValue.length() - 1);
+                    }
+                    return true;
+                }
+                if (keyCode == GLFW.GLFW_KEY_ENTER || keyCode == GLFW.GLFW_KEY_KP_ENTER) {
+                    commitProfileRename();
+                    return true;
+                }
+                if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
+                    renamingProfileId = null;
+                    renamingProfileValue = "";
+                    return true;
+                }
+                return true;
+            }
+            if (newProfileNameFocused) {
+                if (keyCode == GLFW.GLFW_KEY_BACKSPACE) {
+                    if (!newProfileName.isEmpty()) {
+                        newProfileName = newProfileName.substring(0, newProfileName.length() - 1);
+                    }
+                    return true;
+                }
+                if (keyCode == GLFW.GLFW_KEY_ENTER || keyCode == GLFW.GLFW_KEY_KP_ENTER) {
+                    createNewProfileFromCurrent();
+                    return true;
+                }
+            }
+            if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
+                closeProfileModal();
+                return true;
+            }
+            return true;
+        }
+
         if (focusedKey != null) {
             if (keyCode == GLFW.GLFW_KEY_BACKSPACE) { if (!focusBuffer.isEmpty()) focusBuffer = focusBuffer.substring(0, focusBuffer.length() - 1); return true; }
             if (keyCode == GLFW.GLFW_KEY_ENTER || keyCode == GLFW.GLFW_KEY_KP_ENTER) { commitFocusBuffer(); return true; }
@@ -583,10 +1174,20 @@ public class NodeEditorScreen extends Screen {
     }
 
     @Override
-    public boolean mouseReleased(double mouseX, double mouseY, int button) { draggingCanvas = false; draggingNode = false; return super.mouseReleased(mouseX, mouseY, button); }
+    public boolean mouseReleased(double mouseX, double mouseY, int button) {
+        if (showingProfileModal) {
+            return true;
+        }
+        draggingCanvas = false;
+        draggingNode = false;
+        return super.mouseReleased(mouseX, mouseY, button);
+    }
 
     @Override
     public boolean mouseDragged(double mouseX, double mouseY, int button, double deltaX, double deltaY) {
+        if (showingProfileModal) {
+            return true;
+        }
         if (draggingCanvas) { panX += (float) (mouseX - lastMouseX); panY += (float) (mouseY - lastMouseY); lastMouseX = mouseX; lastMouseY = mouseY; return true; }
         if (draggingNode && selectedNode != null) {
             selectedNode.setEditorX(selectedNode.getEditorX() + (int) (deltaX / zoom));

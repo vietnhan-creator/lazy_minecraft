@@ -26,6 +26,7 @@ import net.minecraft.recipe.book.RecipeBookCategory;
 import net.minecraft.recipe.display.RecipeDisplay;
 import net.minecraft.recipe.display.ShapedCraftingRecipeDisplay;
 import net.minecraft.recipe.display.ShapelessCraftingRecipeDisplay;
+import net.minecraft.recipe.display.SlotDisplay;
 import net.minecraft.recipe.display.SlotDisplayContexts;
 import net.minecraft.registry.Registries;
 import net.minecraft.registry.RegistryKey;
@@ -67,6 +68,9 @@ public final class CraftingUtils {
     public record CraftableOutput(String outputId, String displayName, ItemStack previewStack) {
     }
 
+    public record IngredientRequirement(String itemId, String displayName, ItemStack previewStack, int count) {
+    }
+
     private record RecipeBookCatalog(
         Map<String, List<CraftingRecipeCandidate>> recipesByOutput,
         List<CraftableOutput> outputs
@@ -100,6 +104,13 @@ public final class CraftingUtils {
             craftableItems.add(output.previewStack().getItem());
         }
         return craftableItems;
+    }
+
+    public static List<IngredientRequirement> getResolvedIngredients(MinecraftClient client, CraftingRecipeCandidate candidate) {
+        if (candidate == null) {
+            return List.of();
+        }
+        return resolveIngredientRequirements(candidate.entry(), createContext(client));
     }
 
     public static boolean canCraft(ClientPlayerEntity player, CraftingRecipeCandidate candidate) {
@@ -333,6 +344,19 @@ public final class CraftingUtils {
             return ItemStack.EMPTY;
         }
 
+        RecipeDisplay display = entry.display();
+        if (display instanceof ShapedCraftingRecipeDisplay shaped) {
+            ItemStack resultStack = shaped.result().getFirst(context);
+            if (!resultStack.isEmpty() && resultStack.getItem() != Items.AIR) {
+                return resultStack.copy();
+            }
+        } else if (display instanceof ShapelessCraftingRecipeDisplay shapeless) {
+            ItemStack resultStack = shapeless.result().getFirst(context);
+            if (!resultStack.isEmpty() && resultStack.getItem() != Items.AIR) {
+                return resultStack.copy();
+            }
+        }
+
         for (ItemStack stack : entry.getStacks(context)) {
             if (stack != null && !stack.isEmpty() && stack.getItem() != Items.AIR) {
                 return stack.copy();
@@ -350,6 +374,71 @@ public final class CraftingUtils {
             return shapeless.ingredients().size() > 4;
         }
         return false;
+    }
+
+    private static List<IngredientRequirement> resolveIngredientRequirements(RecipeDisplayEntry entry, ContextParameterMap context) {
+        if (entry == null) {
+            return List.of();
+        }
+
+        RecipeDisplay display = entry.display();
+        List<SlotDisplay> ingredientDisplays = new ArrayList<>();
+        if (display instanceof ShapedCraftingRecipeDisplay shaped) {
+            ingredientDisplays.addAll(shaped.ingredients());
+        } else if (display instanceof ShapelessCraftingRecipeDisplay shapeless) {
+            ingredientDisplays.addAll(shapeless.ingredients());
+        } else {
+            return List.of();
+        }
+
+        Map<String, IngredientAccumulator> ingredients = new LinkedHashMap<>();
+        for (SlotDisplay ingredientDisplay : ingredientDisplays) {
+            if (ingredientDisplay == null) {
+                continue;
+            }
+
+            ItemStack stack = ingredientDisplay.getFirst(context);
+            if (stack == null || stack.isEmpty() || stack.getItem() == Items.AIR) {
+                continue;
+            }
+
+            Identifier itemId = Registries.ITEM.getId(stack.getItem());
+            if (itemId == null) {
+                continue;
+            }
+
+            ingredients.computeIfAbsent(itemId.toString(), ignored ->
+                new IngredientAccumulator(stack.getName().getString(), stack.copy())
+            ).increment();
+        }
+
+        List<IngredientRequirement> resolved = new ArrayList<>();
+        for (Map.Entry<String, IngredientAccumulator> entrySet : ingredients.entrySet()) {
+            IngredientAccumulator accumulator = entrySet.getValue();
+            resolved.add(new IngredientRequirement(
+                entrySet.getKey(),
+                accumulator.displayName,
+                accumulator.previewStack.copy(),
+                accumulator.count
+            ));
+        }
+        return List.copyOf(resolved);
+    }
+
+    private static final class IngredientAccumulator {
+        private final String displayName;
+        private final ItemStack previewStack;
+        private int count;
+
+        private IngredientAccumulator(String displayName, ItemStack previewStack) {
+            this.displayName = displayName;
+            this.previewStack = previewStack;
+            this.count = 0;
+        }
+
+        private void increment() {
+            count++;
+        }
     }
 
     private static Set<Integer> collectRecipeBookIds(MinecraftClient client, ContextParameterMap context) {

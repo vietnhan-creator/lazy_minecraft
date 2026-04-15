@@ -4,9 +4,11 @@ import baritone.api.BaritoneAPI;
 import baritone.api.pathing.goals.GoalNear;
 import dev.nhann.botmanager.orchestrator.InputLockManager;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import net.minecraft.block.Blocks;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.item.Item;
@@ -39,12 +41,16 @@ public class AutoCraftNode extends AbstractPipelineNode {
     private static final int OUTPUT_WAIT_TICKS = 12;
     private static final int TABLE_OPEN_RETRY_TICKS = 10;
     private static final int MAX_TABLE_OPEN_ATTEMPTS = 6;
+    private static final int MAX_DEPENDENCY_DEPTH = 4;
+    private static final int PLACEMENT_SEARCH_RADIUS = 8;
 
     private enum State {
         IDLE,
         PREPARING,
+        CRAFTING_PREREQUISITE,
         SEARCHING_TABLE,
         TRAVELING,
+        TRAVELING_TO_PLACEMENT,
         PLACING_TABLE,
         OPENING_TABLE,
         CLICKING_RECIPE,
@@ -60,19 +66,60 @@ public class AutoCraftNode extends AbstractPipelineNode {
         PREREQUISITE_TABLE
     }
 
+    public enum CraftGoalMode {
+        EXACT_COUNT("Exact Count"),
+        UNTIL_MATERIALS_EXHAUSTED("Until Materials Exhausted");
+
+        private final String label;
+
+        CraftGoalMode(String label) {
+            this.label = label;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public static CraftGoalMode fromString(String rawValue) {
+            if (rawValue == null || rawValue.isBlank()) {
+                return EXACT_COUNT;
+            }
+            try {
+                return CraftGoalMode.valueOf(rawValue.trim().toUpperCase());
+            } catch (IllegalArgumentException ignored) {
+                return EXACT_COUNT;
+            }
+        }
+    }
+
     private enum TablePreparationResult {
         STARTED,
         NO_RECIPE,
         MISSING_INGREDIENTS
     }
 
+    private record DependencyPlan(String itemId, int craftCount, String displayName, List<DependencyPlan> prerequisites) {
+    }
+
+    private record ResolveResult(boolean resolved, DependencyPlan plan) {
+    }
+
+    private record PlacementTarget(BlockPos placePos, BlockPos standPos) {
+    }
+
     public static final class CraftTarget {
         private String itemId;
         private int craftCount;
+        private CraftGoalMode mode;
 
         public CraftTarget(String itemId, int craftCount) {
+            this(itemId, craftCount, CraftGoalMode.EXACT_COUNT);
+        }
+
+        public CraftTarget(String itemId, int craftCount, CraftGoalMode mode) {
             this.itemId = itemId;
             this.craftCount = craftCount;
+            this.mode = mode != null ? mode : CraftGoalMode.EXACT_COUNT;
         }
 
         public String getItemId() {
@@ -89,6 +136,14 @@ public class AutoCraftNode extends AbstractPipelineNode {
 
         public void setCraftCount(int craftCount) {
             this.craftCount = craftCount;
+        }
+
+        public CraftGoalMode getMode() {
+            return mode;
+        }
+
+        public void setMode(CraftGoalMode mode) {
+            this.mode = mode != null ? mode : CraftGoalMode.EXACT_COUNT;
         }
     }
 
@@ -107,6 +162,9 @@ public class AutoCraftNode extends AbstractPipelineNode {
     private CraftingUtils.CraftingRecipeCandidate currentCandidate = null;
     private int currentCandidateIndex = -1;
     private CraftingUtils.CraftingRecipeCandidate tablePrerequisiteCandidate = null;
+    private AutoCraftNode prerequisiteCrafter = null;
+    private String prerequisiteSummary = "";
+    private int dependencyDepth = 0;
 
     private BlockPos tablePos = null;
     private int stateTicks = 0;
@@ -114,6 +172,8 @@ public class AutoCraftNode extends AbstractPipelineNode {
     private int tableOpenAttempts = 0;
     private boolean placedTableByUs = false;
     private BlockPos placedTablePos = null;
+    private BlockPos plannedPlacementPos = null;
+    private BlockPos plannedPlacementStandPos = null;
 
     // Getters and Setters for UI and Serialization
     public List<CraftTarget> getTargets() {
@@ -140,7 +200,7 @@ public class AutoCraftNode extends AbstractPipelineNode {
         if (trimmed.isBlank()) {
             return;
         }
-        targets.add(new CraftTarget(trimmed, normalizeCraftCount(maxCraftsEach)));
+        targets.add(new CraftTarget(trimmed, normalizeCraftCount(maxCraftsEach), CraftGoalMode.EXACT_COUNT));
     }
 
     public void removeTarget(int index) {
@@ -161,6 +221,24 @@ public class AutoCraftNode extends AbstractPipelineNode {
         targets.get(index).setCraftCount(normalizeCraftCount(craftCount));
     }
 
+    public CraftGoalMode getTargetMode(int index) {
+        if (index < 0 || index >= targets.size()) {
+            return CraftGoalMode.EXACT_COUNT;
+        }
+        CraftGoalMode mode = targets.get(index).getMode();
+        return mode != null ? mode : CraftGoalMode.EXACT_COUNT;
+    }
+
+    public void setTargetMode(int index, CraftGoalMode mode) {
+        if (index < 0 || index >= targets.size()) {
+            return;
+        }
+        targets.get(index).setMode(mode);
+        if (getTargetMode(index) == CraftGoalMode.EXACT_COUNT) {
+            targets.get(index).setCraftCount(normalizeCraftCount(targets.get(index).getCraftCount()));
+        }
+    }
+
     public boolean isStopOnMissing() {
         return stopOnMissing;
     }
@@ -175,6 +253,10 @@ public class AutoCraftNode extends AbstractPipelineNode {
 
     public void setRecycleTable(boolean val) {
         this.recycleTable = val;
+    }
+
+    public void setDependencyDepth(int dependencyDepth) {
+        this.dependencyDepth = Math.max(0, dependencyDepth);
     }
 
     @Override
@@ -215,8 +297,10 @@ public class AutoCraftNode extends AbstractPipelineNode {
 
         switch (internalState) {
             case PREPARING -> tickPreparing(client);
+            case CRAFTING_PREREQUISITE -> tickCraftingPrerequisite(client);
             case SEARCHING_TABLE -> tickSearchingTable(client);
             case TRAVELING -> tickTraveling(client);
+            case TRAVELING_TO_PLACEMENT -> tickTravelingToPlacement(client);
             case PLACING_TABLE -> tickPlacingTable(client);
             case OPENING_TABLE -> tickOpeningTable(client);
             case CLICKING_RECIPE -> tickClickingRecipe(client);
@@ -257,7 +341,14 @@ public class AutoCraftNode extends AbstractPipelineNode {
         }
 
         if (!selectCraftableTargetCandidate(client, 0)) {
-            handleTargetUnavailable(client, "Missing materials for " + describeItem(itemId));
+            if (tryBeginPrerequisiteCraft(client)) {
+                return;
+            }
+            if (isCurrentTargetUntilMaterialsExhausted()) {
+                advanceToNextTarget(client, "No craftable materials left for " + describeItem(itemId));
+            } else {
+                handleTargetUnavailable(client, "Missing materials for " + describeItem(itemId));
+            }
         }
     }
 
@@ -365,12 +456,26 @@ public class AutoCraftNode extends AbstractPipelineNode {
             return;
         }
 
-        BlockPos placementPos = findPlacementPos(client);
-        if (placementPos == null) {
+        PlacementTarget placementTarget = getPlacementTarget(client);
+        if (placementTarget == null) {
             handleTableRequirementUnavailable(client, "No valid spot to place Crafting Table");
             return;
         }
 
+        double distSq = client.player.getPos().squaredDistanceTo(Vec3d.ofCenter(placementTarget.standPos()));
+        if (distSq > 9.0) {
+            plannedPlacementPos = placementTarget.placePos().toImmutable();
+            plannedPlacementStandPos = placementTarget.standPos().toImmutable();
+            internalState = State.TRAVELING_TO_PLACEMENT;
+            stateTicks = 0;
+            BaritoneAPI.getProvider().getPrimaryBaritone()
+                .getCustomGoalProcess()
+                .setGoalAndPath(new GoalNear(plannedPlacementStandPos, 1));
+            setStatus(NodeStatus.RUNNING, "Moving to a clear spot for Crafting Table...");
+            return;
+        }
+
+        BlockPos placementPos = placementTarget.placePos();
         BlockHitResult hit = new BlockHitResult(Vec3d.ofCenter(placementPos.down()), Direction.UP, placementPos.down(), false);
         client.interactionManager.interactBlock(client.player, Hand.MAIN_HAND, hit);
         client.player.swingHand(Hand.MAIN_HAND);
@@ -378,10 +483,41 @@ public class AutoCraftNode extends AbstractPipelineNode {
         tablePos = placementPos;
         placedTablePos = placementPos.toImmutable();
         placedTableByUs = true;
+        plannedPlacementPos = null;
+        plannedPlacementStandPos = null;
         internalState = State.OPENING_TABLE;
         stateTicks = 0;
         tableOpenAttempts = 0;
         setStatus(NodeStatus.RUNNING, "Placed Crafting Table, opening...");
+    }
+
+    private void tickTravelingToPlacement(MinecraftClient client) {
+        PlacementTarget placementTarget = getPlacementTarget(client);
+        if (placementTarget == null) {
+            plannedPlacementPos = null;
+            plannedPlacementStandPos = null;
+            internalState = State.PLACING_TABLE;
+            stateTicks = 0;
+            return;
+        }
+
+        plannedPlacementPos = placementTarget.placePos().toImmutable();
+        plannedPlacementStandPos = placementTarget.standPos().toImmutable();
+        double distSq = client.player.getPos().squaredDistanceTo(Vec3d.ofCenter(plannedPlacementStandPos));
+        if (distSq <= 9.0) {
+            BaritoneAPI.getProvider().getPrimaryBaritone().getPathingBehavior().cancelEverything();
+            internalState = State.PLACING_TABLE;
+            stateTicks = 0;
+            setStatus(NodeStatus.RUNNING, "Found a clear placement spot...");
+            return;
+        }
+
+        if (!BaritoneAPI.getProvider().getPrimaryBaritone().getPathingBehavior().isPathing() || stateTicks % 20 == 0) {
+            BaritoneAPI.getProvider().getPrimaryBaritone()
+                .getCustomGoalProcess()
+                .setGoalAndPath(new GoalNear(plannedPlacementStandPos, 1));
+        }
+        setStatus(NodeStatus.RUNNING, "Moving to a clear spot for Crafting Table...");
     }
 
     private void tickOpeningTable(MinecraftClient client) {
@@ -458,6 +594,9 @@ public class AutoCraftNode extends AbstractPipelineNode {
         }
 
         if (!CraftingUtils.canCraft(client.player, candidate)) {
+            if (handleExhaustedTarget(client, "Finished crafting all possible " + describeItem(getCurrentTargetItemId()))) {
+                return;
+            }
             handleActiveCraftUnavailable(client, "Missing materials for " + candidate.displayName());
             return;
         }
@@ -502,6 +641,9 @@ public class AutoCraftNode extends AbstractPipelineNode {
         }
 
         if (!CraftingUtils.canCraft(client.player, candidate)) {
+            if (handleExhaustedTarget(client, "Finished crafting all possible " + describeItem(getCurrentTargetItemId()))) {
+                return;
+            }
             handleActiveCraftUnavailable(client, "Missing materials for " + candidate.displayName());
             return;
         }
@@ -552,7 +694,7 @@ public class AutoCraftNode extends AbstractPipelineNode {
         itemsCraftedForCurrent += movedItemCount;
 
         int targetCraftCount = getCurrentTargetCraftCount();
-        if (targetCraftCount > 0 && itemsCraftedForCurrent >= targetCraftCount) {
+        if (isCurrentTargetExactCount() && itemsCraftedForCurrent >= targetCraftCount) {
             advanceToNextTarget(client, "Finished crafting " + describeItem(getCurrentTargetItemId()));
             return;
         }
@@ -565,6 +707,15 @@ public class AutoCraftNode extends AbstractPipelineNode {
         }
 
         if (selectCraftableTargetCandidate(client, currentCandidateIndex + 1)) {
+            return;
+        }
+
+        if (tryBeginPrerequisiteCraft(client)) {
+            return;
+        }
+
+        if (isCurrentTargetUntilMaterialsExhausted()) {
+            advanceToNextTarget(client, "Finished crafting all possible " + describeItem(getCurrentTargetItemId()));
             return;
         }
 
@@ -609,9 +760,217 @@ public class AutoCraftNode extends AbstractPipelineNode {
         }
     }
 
+    private void tickCraftingPrerequisite(MinecraftClient client) {
+        if (prerequisiteCrafter == null) {
+            internalState = State.PREPARING;
+            stateTicks = 0;
+            return;
+        }
+
+        if (prerequisiteCrafter.getStatus() == NodeStatus.RUNNING || prerequisiteCrafter.getStatus() == NodeStatus.IDLE) {
+            prerequisiteCrafter.onTick(client);
+            setStatus(
+                NodeStatus.RUNNING,
+                prerequisiteSummary.isBlank()
+                    ? prerequisiteCrafter.getStatusDetail()
+                    : prerequisiteSummary + " -> " + prerequisiteCrafter.getStatusDetail()
+            );
+            return;
+        }
+
+        NodeStatus result = prerequisiteCrafter.getStatus();
+        prerequisiteCrafter.onStop(client);
+        prerequisiteCrafter = null;
+        prerequisiteSummary = "";
+        stateTicks = 0;
+
+        if (result == NodeStatus.SUCCESS) {
+            internalState = State.PREPARING;
+            setStatus(NodeStatus.RUNNING, "Prerequisite crafted, resuming " + describeItem(getCurrentTargetItemId()));
+        } else {
+            handleTargetUnavailable(client, "Missing materials to craft prerequisite for " + describeItem(getCurrentTargetItemId()));
+        }
+    }
+
+    private boolean tryBeginPrerequisiteCraft(MinecraftClient client) {
+        if (client == null || client.player == null || craftPurpose != CraftPurpose.TARGET) {
+            return false;
+        }
+        if (prerequisiteCrafter != null || dependencyDepth >= MAX_DEPENDENCY_DEPTH) {
+            return false;
+        }
+
+        DependencyPlan plan = findCraftableDependencyPlan(client, getCurrentTargetItemId(), getRequiredOutputCountForCurrentTarget());
+        if (plan == null || plan.itemId() == null || plan.itemId().isBlank()) {
+            return false;
+        }
+
+        AutoCraftNode crafter = new AutoCraftNode();
+        crafter.addTargetItem(plan.itemId());
+        crafter.setTargetCraftCount(0, Math.max(1, plan.craftCount()));
+        crafter.setTargetMode(0, CraftGoalMode.EXACT_COUNT);
+        crafter.setStopOnMissing(true);
+        crafter.setRecycleTable(true);
+        crafter.setMaxCraftsEach(Math.max(1, plan.craftCount()));
+        crafter.setDependencyDepth(dependencyDepth + 1);
+        crafter.onStart(client);
+        if (crafter.getStatus() == NodeStatus.FAILURE) {
+            crafter.onStop(client);
+            return false;
+        }
+
+        prerequisiteCrafter = crafter;
+        prerequisiteSummary = "Crafting prerequisite " + (plan.displayName() == null || plan.displayName().isBlank()
+            ? describeItem(plan.itemId())
+            : plan.displayName());
+        dev.nhann.botmanager.BotManagerMod.getInputLockManager().release(this);
+        internalState = State.CRAFTING_PREREQUISITE;
+        stateTicks = 0;
+        setStatus(NodeStatus.RUNNING, prerequisiteSummary + "...");
+        return true;
+    }
+
+    private DependencyPlan findCraftableDependencyPlan(
+        MinecraftClient client,
+        String targetItemId,
+        int requiredOutputCount
+    ) {
+        if (targetItemId == null || targetItemId.isBlank() || requiredOutputCount <= 0) {
+            return null;
+        }
+
+        Map<String, Integer> availableItems = snapshotInventoryCounts(client);
+        availableItems.put(targetItemId, 0);
+
+        ResolveResult result = resolveCraftRequirement(
+            client,
+            targetItemId,
+            requiredOutputCount,
+            availableItems,
+            new HashSet<>(),
+            dependencyDepth
+        );
+        if (!result.resolved() || result.plan() == null) {
+            return null;
+        }
+
+        return findDeepestPrerequisite(result.plan());
+    }
+
+    private ResolveResult resolveCraftRequirement(
+        MinecraftClient client,
+        String targetItemId,
+        int requiredCount,
+        Map<String, Integer> availableItems,
+        Set<String> visiting,
+        int depth
+    ) {
+        if (targetItemId == null || targetItemId.isBlank() || requiredCount <= 0) {
+            return new ResolveResult(false, null);
+        }
+
+        int availableCount = availableItems.getOrDefault(targetItemId, 0);
+        if (availableCount >= requiredCount) {
+            availableItems.put(targetItemId, availableCount - requiredCount);
+            return new ResolveResult(true, null);
+        }
+
+        if (depth > MAX_DEPENDENCY_DEPTH || !visiting.add(targetItemId)) {
+            return new ResolveResult(false, null);
+        }
+
+        int missingOutput = requiredCount - availableCount;
+        availableItems.put(targetItemId, 0);
+        List<CraftingUtils.CraftingRecipeCandidate> candidates = CraftingUtils.getRecipesForItem(client, targetItemId);
+        for (CraftingUtils.CraftingRecipeCandidate candidate : candidates) {
+            if (!targetItemId.equals(candidate.outputId())) {
+                continue;
+            }
+
+            int outputCount = Math.max(1, candidate.previewStack().getCount());
+            int craftsNeeded = Math.max(1, (missingOutput + outputCount - 1) / outputCount);
+            Map<String, Integer> workingItems = new HashMap<>(availableItems);
+            List<DependencyPlan> prerequisitePlans = new ArrayList<>();
+            boolean resolvable = true;
+
+            for (CraftingUtils.IngredientRequirement requirement : CraftingUtils.getResolvedIngredients(client, candidate)) {
+                int neededAmount = requirement.count() * craftsNeeded;
+                ResolveResult ingredientResult = resolveCraftRequirement(
+                    client,
+                    requirement.itemId(),
+                    neededAmount,
+                    workingItems,
+                    new HashSet<>(visiting),
+                    depth + 1
+                );
+                if (!ingredientResult.resolved()) {
+                    resolvable = false;
+                    break;
+                }
+                if (ingredientResult.plan() != null) {
+                    prerequisitePlans.add(ingredientResult.plan());
+                }
+            }
+
+            if (resolvable) {
+                int remainingOutput = workingItems.getOrDefault(targetItemId, 0) + craftsNeeded * outputCount - requiredCount;
+                workingItems.put(targetItemId, Math.max(0, remainingOutput));
+                availableItems.clear();
+                availableItems.putAll(workingItems);
+                return new ResolveResult(
+                    true,
+                    new DependencyPlan(targetItemId, requiredCount, candidate.displayName(), List.copyOf(prerequisitePlans))
+                );
+            }
+        }
+
+        return new ResolveResult(false, null);
+    }
+
+    private DependencyPlan findDeepestPrerequisite(DependencyPlan rootPlan) {
+        if (rootPlan == null || rootPlan.prerequisites() == null || rootPlan.prerequisites().isEmpty()) {
+            return null;
+        }
+
+        DependencyPlan current = rootPlan.prerequisites().getFirst();
+        while (current.prerequisites() != null && !current.prerequisites().isEmpty()) {
+            current = current.prerequisites().getFirst();
+        }
+        return current;
+    }
+
+    private int getRequiredOutputCountForCurrentTarget() {
+        if (isCurrentTargetExactCount()) {
+            return Math.max(1, getCurrentTargetCraftCount() - itemsCraftedForCurrent);
+        }
+        return 1;
+    }
+
+    private Map<String, Integer> snapshotInventoryCounts(MinecraftClient client) {
+        Map<String, Integer> counts = new HashMap<>();
+        if (client == null || client.player == null) {
+            return counts;
+        }
+
+        for (int i = 0; i < client.player.getInventory().size(); i++) {
+            ItemStack stack = client.player.getInventory().getStack(i);
+            if (stack.isEmpty()) {
+                continue;
+            }
+
+            String itemId = Registries.ITEM.getId(stack.getItem()).toString();
+            counts.merge(itemId, stack.getCount(), Integer::sum);
+        }
+        return counts;
+    }
+
     private boolean selectCraftableTargetCandidate(MinecraftClient client, int startIndex) {
+        String expectedOutputId = getCurrentTargetItemId();
         for (int i = Math.max(0, startIndex); i < currentCandidates.size(); i++) {
             CraftingUtils.CraftingRecipeCandidate candidate = currentCandidates.get(i);
+            if (expectedOutputId != null && !expectedOutputId.equals(candidate.outputId())) {
+                continue;
+            }
             if (!CraftingUtils.canCraft(client.player, candidate)) {
                 continue;
             }
@@ -642,6 +1001,9 @@ public class AutoCraftNode extends AbstractPipelineNode {
         }
 
         for (CraftingUtils.CraftingRecipeCandidate candidate : candidates) {
+            if (!CRAFTING_TABLE_ID.equals(candidate.outputId())) {
+                continue;
+            }
             if (candidate.requiresCraftingTable()) {
                 continue;
             }
@@ -691,11 +1053,28 @@ public class AutoCraftNode extends AbstractPipelineNode {
             return;
         }
 
+        if (tryBeginPrerequisiteCraft(client)) {
+            return;
+        }
+
         if (stopOnMissing) {
             stopWithStatus(client, NodeStatus.FAILURE, detail, detail);
         } else {
             advanceToNextTarget(client, detail + " - skipping");
         }
+    }
+
+    private boolean handleExhaustedTarget(MinecraftClient client, String statusDetail) {
+        if (craftPurpose != CraftPurpose.TARGET || !isCurrentTargetUntilMaterialsExhausted()) {
+            return false;
+        }
+
+        if (selectCraftableTargetCandidate(client, currentCandidateIndex + 1)) {
+            return true;
+        }
+
+        advanceToNextTarget(client, statusDetail);
+        return true;
     }
 
     private void advanceToNextTarget(MinecraftClient client, String statusDetail) {
@@ -707,6 +1086,8 @@ public class AutoCraftNode extends AbstractPipelineNode {
         currentCandidateIndex = -1;
         craftPurpose = CraftPurpose.TARGET;
         tablePrerequisiteCandidate = null;
+        plannedPlacementPos = null;
+        plannedPlacementStandPos = null;
         internalState = State.PREPARING;
         stateTicks = 0;
         outputWaitTicks = 0;
@@ -733,6 +1114,19 @@ public class AutoCraftNode extends AbstractPipelineNode {
             return null;
         }
         return targets.get(currentItemIndex);
+    }
+
+    private CraftGoalMode getCurrentTargetMode() {
+        CraftTarget target = getCurrentTarget();
+        return target != null && target.getMode() != null ? target.getMode() : CraftGoalMode.EXACT_COUNT;
+    }
+
+    private boolean isCurrentTargetExactCount() {
+        return getCurrentTargetMode() == CraftGoalMode.EXACT_COUNT;
+    }
+
+    private boolean isCurrentTargetUntilMaterialsExhausted() {
+        return getCurrentTargetMode() == CraftGoalMode.UNTIL_MATERIALS_EXHAUSTED;
     }
 
     private String getCurrentTargetItemId() {
@@ -802,18 +1196,93 @@ public class AutoCraftNode extends AbstractPipelineNode {
     }
 
     private BlockPos findPlacementPos(MinecraftClient client) {
+        PlacementTarget placementTarget = getPlacementTarget(client);
+        return placementTarget != null ? placementTarget.placePos() : null;
+    }
+
+    private PlacementTarget getPlacementTarget(MinecraftClient client) {
+        if (client == null || client.player == null || client.world == null) {
+            return null;
+        }
+
+        if (plannedPlacementPos != null
+            && plannedPlacementStandPos != null
+            && isValidPlacementPos(client, plannedPlacementPos)
+            && canStandAt(client, plannedPlacementStandPos)) {
+            return new PlacementTarget(plannedPlacementPos, plannedPlacementStandPos);
+        }
+
         BlockPos playerPos = client.player.getBlockPos();
-        for (int y = -1; y <= 1; y++) {
-            for (Direction dir : Direction.Type.HORIZONTAL) {
-                BlockPos pos = playerPos.offset(dir).up(y);
-                if (client.world.getBlockState(pos).isReplaceable()
-                    && client.world.getFluidState(pos).isEmpty()
-                    && client.world.getBlockState(pos.down()).isSolidBlock(client.world, pos.down())) {
-                    return pos;
+        PlacementTarget best = null;
+        double bestDistSq = Double.MAX_VALUE;
+
+        for (int y = -2; y <= 2; y++) {
+            for (int dx = -PLACEMENT_SEARCH_RADIUS; dx <= PLACEMENT_SEARCH_RADIUS; dx++) {
+                for (int dz = -PLACEMENT_SEARCH_RADIUS; dz <= PLACEMENT_SEARCH_RADIUS; dz++) {
+                    BlockPos placePos = playerPos.add(dx, y, dz);
+                    if (!isValidPlacementPos(client, placePos)) {
+                        continue;
+                    }
+
+                    BlockPos standPos = findPlacementStandPos(client, placePos);
+                    if (standPos == null) {
+                        continue;
+                    }
+
+                    double distSq = client.player.getPos().squaredDistanceTo(Vec3d.ofCenter(standPos));
+                    if (distSq < bestDistSq) {
+                        bestDistSq = distSq;
+                        best = new PlacementTarget(placePos.toImmutable(), standPos.toImmutable());
+                    }
                 }
             }
         }
-        return null;
+
+        return best;
+    }
+
+    private BlockPos findPlacementStandPos(MinecraftClient client, BlockPos placePos) {
+        if (client == null || placePos == null) {
+            return null;
+        }
+
+        BlockPos best = null;
+        double bestDistSq = Double.MAX_VALUE;
+        for (int y = -1; y <= 1; y++) {
+            for (Direction dir : Direction.Type.HORIZONTAL) {
+                BlockPos standPos = placePos.offset(dir).up(y);
+                if (!canStandAt(client, standPos)) {
+                    continue;
+                }
+
+                double distSq = client.player.getPos().squaredDistanceTo(Vec3d.ofCenter(standPos));
+                if (distSq < bestDistSq) {
+                    bestDistSq = distSq;
+                    best = standPos.toImmutable();
+                }
+            }
+        }
+        return best;
+    }
+
+    private boolean isValidPlacementPos(MinecraftClient client, BlockPos pos) {
+        return client != null
+            && client.world != null
+            && pos != null
+            && client.world.getBlockState(pos).isReplaceable()
+            && client.world.getFluidState(pos).isEmpty()
+            && client.world.getBlockState(pos.down()).isSolidBlock(client.world, pos.down());
+    }
+
+    private boolean canStandAt(MinecraftClient client, BlockPos pos) {
+        if (client == null || client.world == null || pos == null) {
+            return false;
+        }
+        return client.world.getBlockState(pos).isReplaceable()
+            && client.world.getFluidState(pos).isEmpty()
+            && client.world.getBlockState(pos.up()).isReplaceable()
+            && client.world.getFluidState(pos.up()).isEmpty()
+            && client.world.getBlockState(pos.down()).isSolidBlock(client.world, pos.down());
     }
 
     private void selectHotbarSlot(MinecraftClient client, int hotbarSlot) {
@@ -947,6 +1416,12 @@ public class AutoCraftNode extends AbstractPipelineNode {
     @Override
     public void onStop(MinecraftClient client) {
         closeCraftingScreenIfOpen(client);
+        if (prerequisiteCrafter != null) {
+            prerequisiteCrafter.onStop(client);
+            prerequisiteCrafter = null;
+        }
+        plannedPlacementPos = null;
+        plannedPlacementStandPos = null;
         BaritoneAPI.getProvider().getPrimaryBaritone().getPathingBehavior().cancelEverything();
         dev.nhann.botmanager.BotManagerMod.getInputLockManager().release(this);
         internalState = State.IDLE;
@@ -962,12 +1437,17 @@ public class AutoCraftNode extends AbstractPipelineNode {
         currentCandidate = null;
         currentCandidateIndex = -1;
         tablePrerequisiteCandidate = null;
+        prerequisiteCrafter = null;
+        prerequisiteSummary = "";
         tablePos = null;
+        plannedPlacementPos = null;
+        plannedPlacementStandPos = null;
         stateTicks = 0;
         outputWaitTicks = 0;
         tableOpenAttempts = 0;
         placedTableByUs = false;
         placedTablePos = null;
+        dependencyDepth = Math.max(0, dependencyDepth);
         setStatus(NodeStatus.IDLE, "Idle");
     }
 
@@ -1104,7 +1584,8 @@ public class AutoCraftNode extends AbstractPipelineNode {
             }
             serializedTargets.add(Map.of(
                 "itemId", target.getItemId(),
-                "count", normalizeCraftCount(target.getCraftCount())
+                "count", normalizeSerializedCraftCount(target),
+                "mode", serializeGoalMode(target)
             ));
             legacyTargetItems.add(target.getItemId());
         }
@@ -1168,7 +1649,8 @@ public class AutoCraftNode extends AbstractPipelineNode {
         if (rawValue instanceof String itemId) {
             String trimmed = itemId.trim();
             if (!trimmed.isBlank()) {
-                return new CraftTarget(trimmed, normalizeCraftCount(fallbackCount));
+                CraftGoalMode mode = inferLegacyCraftGoalMode(fallbackCount);
+                return new CraftTarget(trimmed, defaultCraftCountForMode(mode, fallbackCount), mode);
             }
             return null;
         }
@@ -1184,10 +1666,13 @@ public class AutoCraftNode extends AbstractPipelineNode {
                     return null;
                 }
                 Map<String, Object> converted = rawMapAsStringObject(rawMap);
-                int count = normalizeCraftCount(readInt(converted, "count",
+                int rawCount = readInt(converted, "count",
                     readInt(converted, "craftCount",
-                        readInt(converted, "quantity", fallbackCount))));
-                return new CraftTarget(trimmed, count);
+                        readInt(converted, "quantity", fallbackCount)));
+                CraftGoalMode mode = converted.containsKey("mode")
+                    ? CraftGoalMode.fromString(readString(converted, "mode", CraftGoalMode.EXACT_COUNT.name()))
+                    : inferLegacyCraftGoalMode(rawCount);
+                return new CraftTarget(trimmed, defaultCraftCountForMode(mode, rawCount), mode);
             }
         }
 
@@ -1206,6 +1691,32 @@ public class AutoCraftNode extends AbstractPipelineNode {
 
     private int normalizeCraftCount(int craftCount) {
         return Math.max(0, Math.min(999, craftCount));
+    }
+
+    private int normalizeSerializedCraftCount(CraftTarget target) {
+        if (target == null) {
+            return 1;
+        }
+        if ((target.getMode() != null ? target.getMode() : CraftGoalMode.EXACT_COUNT) == CraftGoalMode.UNTIL_MATERIALS_EXHAUSTED) {
+            return 1;
+        }
+        return Math.max(1, normalizeCraftCount(target.getCraftCount()));
+    }
+
+    private String serializeGoalMode(CraftTarget target) {
+        CraftGoalMode mode = target != null && target.getMode() != null ? target.getMode() : CraftGoalMode.EXACT_COUNT;
+        return mode.name();
+    }
+
+    private CraftGoalMode inferLegacyCraftGoalMode(int rawCount) {
+        return rawCount == 0 ? CraftGoalMode.UNTIL_MATERIALS_EXHAUSTED : CraftGoalMode.EXACT_COUNT;
+    }
+
+    private int defaultCraftCountForMode(CraftGoalMode mode, int rawCount) {
+        if (mode == CraftGoalMode.UNTIL_MATERIALS_EXHAUSTED) {
+            return 1;
+        }
+        return Math.max(1, normalizeCraftCount(rawCount));
     }
 
     private boolean readBoolean(Map<String, Object> data, String key, boolean fallback) {
