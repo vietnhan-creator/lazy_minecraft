@@ -1,14 +1,15 @@
 package dev.nhann.botmanager.nodes;
 
-import baritone.api.BaritoneAPI;
-import baritone.api.pathing.goals.GoalNear;
 import dev.nhann.botmanager.BotManagerMod;
 import dev.nhann.botmanager.orchestrator.InputLockManager;
+import dev.nhann.botmanager.runtime.station.StationUsePolicy;
+import dev.nhann.botmanager.runtime.station.StationWorkflow;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import net.minecraft.block.Block;
+import net.minecraft.block.Blocks;
 import net.minecraft.block.entity.AbstractFurnaceBlockEntity;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.entity.player.PlayerInventory;
@@ -42,8 +43,6 @@ import net.minecraft.util.math.Vec3d;
 public class AutoSmeltNode extends AbstractPipelineNode {
     private static final String FURNACE_ITEM_ID = "minecraft:furnace";
     private static final int STATION_SEARCH_RADIUS = 20;
-    private static final int STATION_OPEN_RETRY_TICKS = 10;
-    private static final int MAX_STATION_OPEN_ATTEMPTS = 6;
     private static final int PLACEMENT_SEARCH_RADIUS = 8;
 
     private enum State {
@@ -130,9 +129,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         }
     }
 
-    private record PlacementTarget(BlockPos placePos, BlockPos standPos) {
-    }
-
     private State internalState = State.IDLE;
 
     private List<SmeltTarget> targets = new ArrayList<>();
@@ -147,19 +143,17 @@ public class AutoSmeltNode extends AbstractPipelineNode {
     private int processedInputCount = 0;
     private int collectedOutputCount = 0;
     private int stateTicks = 0;
-    private int stationOpenAttempts = 0;
     private int idleTicks = 0;
 
     private List<SmeltingUtils.SmeltingRecipeCandidate> currentCandidates = List.of();
     private SmeltingUtils.SmeltingRecipeCandidate currentCandidate = null;
     private int currentCandidateIndex = -1;
+    private final StationWorkflow stationWorkflow = new StationWorkflow(BotManagerMod.getNavigationController());
 
     private BlockPos stationPos = null;
     private boolean placedStationByUs = false;
     private BlockPos placedStationPos = null;
     private SmeltingUtils.StationType placedStationType = null;
-    private BlockPos plannedPlacementPos = null;
-    private BlockPos plannedPlacementStandPos = null;
 
     private AutoCraftNode furnaceCrafter = null;
 
@@ -321,11 +315,7 @@ public class AutoSmeltNode extends AbstractPipelineNode {
 
         switch (internalState) {
             case PREPARING_TARGET -> tickPreparingTarget(client);
-            case SEARCHING_STATION -> tickSearchingStation(client);
-            case TRAVELING -> tickTraveling(client);
-            case TRAVELING_TO_PLACEMENT -> tickTravelingToPlacement(client);
-            case PLACING_STATION -> tickPlacingStation(client);
-            case OPENING_STATION -> tickOpeningStation(client);
+            case SEARCHING_STATION, TRAVELING, TRAVELING_TO_PLACEMENT, PLACING_STATION, OPENING_STATION -> tickSearchingStation(client);
             case LOADING_INPUT -> tickLoadingInput(client);
             case LOADING_FUEL -> tickLoadingFuel(client);
             case WAITING_COOK -> tickWaitingCook(client);
@@ -338,7 +328,7 @@ public class AutoSmeltNode extends AbstractPipelineNode {
 
     private void tickPreparingTarget(MinecraftClient client) {
         if (currentTargetIndex >= targets.size()) {
-            if (recycleWorkstation && placedStationByUs) {
+            if (recycleWorkstation) {
                 internalState = State.CLEANUP;
                 stateTicks = 0;
                 setStatus(NodeStatus.RUNNING, "Cleaning up placed workstation...");
@@ -388,179 +378,9 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             return;
         }
 
-        BlockPos foundPos = findNearbyCleanStation(client, currentCandidate.stationType());
-        if (foundPos != null) {
-            stationPos = foundPos;
-            double distSq = client.player.getPos().squaredDistanceTo(Vec3d.ofCenter(stationPos));
-            if (distSq < 16.0) {
-                internalState = State.OPENING_STATION;
-                stateTicks = 0;
-                stationOpenAttempts = 0;
-                setStatus(NodeStatus.RUNNING, "Opening " + currentCandidate.stationType().getLabel() + "...");
-            } else {
-                internalState = State.TRAVELING;
-                stateTicks = 0;
-                BaritoneAPI.getProvider().getPrimaryBaritone()
-                    .getCustomGoalProcess()
-                    .setGoalAndPath(new GoalNear(stationPos, 2));
-                setStatus(NodeStatus.RUNNING, "Moving to " + currentCandidate.stationType().getLabel() + "...");
-            }
-            return;
-        }
-
-        if (findWorkstationInventorySlot(client, currentCandidate.stationType()) != -1) {
-            internalState = State.PLACING_STATION;
-            stateTicks = 0;
-            setStatus(NodeStatus.RUNNING, "Placing " + currentCandidate.stationType().getLabel() + "...");
-            return;
-        }
-
-        if (currentCandidate.stationType() == SmeltingUtils.StationType.FURNACE && beginFurnacePrerequisiteCraft(client)) {
-            return;
-        }
-
-        if (selectTargetCandidate(client, currentCandidateIndex + 1)) {
-            return;
-        }
-
-        handleTargetUnavailable(client, noStationMessage(currentCandidate));
-    }
-
-    private void tickTraveling(MinecraftClient client) {
-        if (stationPos == null || !matchesStationBlock(client, stationPos, currentCandidate != null ? currentCandidate.stationType() : null)) {
-            internalState = State.SEARCHING_STATION;
-            stateTicks = 0;
-            return;
-        }
-
-        double distSq = client.player.getPos().squaredDistanceTo(Vec3d.ofCenter(stationPos));
-        if (distSq < 16.0) {
-            BaritoneAPI.getProvider().getPrimaryBaritone().getPathingBehavior().cancelEverything();
-            internalState = State.OPENING_STATION;
-            stateTicks = 0;
-            stationOpenAttempts = 0;
-            setStatus(NodeStatus.RUNNING, "Opening " + currentCandidate.stationType().getLabel() + "...");
-        } else if (!BaritoneAPI.getProvider().getPrimaryBaritone().getPathingBehavior().isPathing() && stateTicks % 20 == 0) {
-            BaritoneAPI.getProvider().getPrimaryBaritone()
-                .getCustomGoalProcess()
-                .setGoalAndPath(new GoalNear(stationPos, 2));
-        }
-    }
-
-    private void tickPlacingStation(MinecraftClient client) {
-        if (!(client.player.currentScreenHandler instanceof PlayerScreenHandler handler)) {
-            client.player.closeHandledScreen();
-            setStatus(NodeStatus.RUNNING, "Returning to inventory before placing workstation...");
-            return;
-        }
-
-        if (currentCandidate == null) {
-            internalState = State.PREPARING_TARGET;
-            stateTicks = 0;
-            return;
-        }
-
-        int hotbarSlot = findWorkstationHotbarSlot(client, currentCandidate.stationType());
-        if (hotbarSlot == -1) {
-            int inventorySlot = findWorkstationInventorySlot(client, currentCandidate.stationType());
-            if (inventorySlot == -1) {
-                internalState = State.SEARCHING_STATION;
-                stateTicks = 0;
-                return;
-            }
-
-            int slotId = findPlayerInventorySlotId(handler, inventorySlot);
-            if (slotId == -1) {
-                stopWithStatus(client, NodeStatus.FAILURE, "Unable to access workstation slot", "Workstation slot unavailable");
-                return;
-            }
-
-            int targetHotbar = chooseStagingHotbarSlot(client, currentCandidate.stationType().getItem());
-
-            client.interactionManager.clickSlot(handler.syncId, slotId, targetHotbar, SlotActionType.SWAP, client.player);
-            refreshHeldHotbarSlot(client, targetHotbar);
-            setStatus(NodeStatus.RUNNING, "Moving " + currentCandidate.stationType().getLabel() + " to hotbar...");
-            return;
-        }
-
-        if (!prepareHeldWorkstation(client, hotbarSlot, currentCandidate.stationType())) {
-            return;
-        }
-
-        PlacementTarget placementTarget = getPlacementTarget(client);
-        if (placementTarget == null) {
-            handleTargetUnavailable(client, "No valid spot to place " + currentCandidate.stationType().getLabel());
-            return;
-        }
-
-        double distSq = client.player.getPos().squaredDistanceTo(Vec3d.ofCenter(placementTarget.standPos()));
-        if (distSq > 9.0) {
-            plannedPlacementPos = placementTarget.placePos().toImmutable();
-            plannedPlacementStandPos = placementTarget.standPos().toImmutable();
-            internalState = State.TRAVELING_TO_PLACEMENT;
-            stateTicks = 0;
-            BaritoneAPI.getProvider().getPrimaryBaritone()
-                .getCustomGoalProcess()
-                .setGoalAndPath(new GoalNear(plannedPlacementStandPos, 1));
-            setStatus(NodeStatus.RUNNING, "Moving to a clear spot for " + currentCandidate.stationType().getLabel() + "...");
-            return;
-        }
-
-        BlockPos placementPos = placementTarget.placePos();
-        BlockHitResult hit = new BlockHitResult(Vec3d.ofCenter(placementPos.down()), Direction.UP, placementPos.down(), false);
-        client.interactionManager.interactBlock(client.player, Hand.MAIN_HAND, hit);
-        client.player.swingHand(Hand.MAIN_HAND);
-
-        stationPos = placementPos.toImmutable();
-        placedStationPos = stationPos.toImmutable();
-        placedStationByUs = true;
-        placedStationType = currentCandidate.stationType();
-        plannedPlacementPos = null;
-        plannedPlacementStandPos = null;
-        internalState = State.OPENING_STATION;
-        stateTicks = 0;
-        stationOpenAttempts = 0;
-        setStatus(NodeStatus.RUNNING, "Placed " + currentCandidate.stationType().getLabel() + ", opening...");
-    }
-
-    private void tickTravelingToPlacement(MinecraftClient client) {
-        PlacementTarget placementTarget = getPlacementTarget(client);
-        if (placementTarget == null) {
-            plannedPlacementPos = null;
-            plannedPlacementStandPos = null;
-            internalState = State.PLACING_STATION;
-            stateTicks = 0;
-            return;
-        }
-
-        plannedPlacementPos = placementTarget.placePos().toImmutable();
-        plannedPlacementStandPos = placementTarget.standPos().toImmutable();
-        double distSq = client.player.getPos().squaredDistanceTo(Vec3d.ofCenter(plannedPlacementStandPos));
-        if (distSq <= 9.0) {
-            BaritoneAPI.getProvider().getPrimaryBaritone().getPathingBehavior().cancelEverything();
-            internalState = State.PLACING_STATION;
-            stateTicks = 0;
-            setStatus(NodeStatus.RUNNING, "Found a clear placement spot...");
-            return;
-        }
-
-        if (!BaritoneAPI.getProvider().getPrimaryBaritone().getPathingBehavior().isPathing() || stateTicks % 20 == 0) {
-            BaritoneAPI.getProvider().getPrimaryBaritone()
-                .getCustomGoalProcess()
-                .setGoalAndPath(new GoalNear(plannedPlacementStandPos, 1));
-        }
-        setStatus(NodeStatus.RUNNING, "Moving to a clear spot for " + currentCandidate.stationType().getLabel() + "...");
-    }
-
-    private void tickOpeningStation(MinecraftClient client) {
-        if (currentCandidate == null) {
-            internalState = State.PREPARING_TARGET;
-            stateTicks = 0;
-            return;
-        }
-
-        AbstractFurnaceScreenHandler handler = getActiveStationHandler(client);
-        if (handler != null && matchesHandler(handler, currentCandidate.stationType())) {
+        StationWorkflow.EnsureResult result = stationWorkflow.tickEnsureReady(client, smeltingStationContext());
+        syncStationWorkflowState();
+        if (result.progress() == StationWorkflow.EnsureProgress.READY) {
             internalState = State.LOADING_INPUT;
             stateTicks = 0;
             idleTicks = 0;
@@ -568,34 +388,48 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             return;
         }
 
-        if (stationPos == null || !matchesStationBlock(client, stationPos, currentCandidate.stationType())) {
-            internalState = State.SEARCHING_STATION;
-            stateTicks = 0;
-            return;
-        }
-
-        double distSq = client.player.getPos().squaredDistanceTo(Vec3d.ofCenter(stationPos));
-        if (distSq > 20.25) {
-            internalState = State.TRAVELING;
-            stateTicks = 0;
-            return;
-        }
-
-        if (stateTicks == 1 || stateTicks % STATION_OPEN_RETRY_TICKS == 0) {
-            BlockHitResult hit = new BlockHitResult(Vec3d.ofCenter(stationPos), Direction.UP, stationPos, false);
-            client.interactionManager.interactBlock(client.player, Hand.MAIN_HAND, hit);
-            stationOpenAttempts++;
-        }
-
-        if (stationOpenAttempts > MAX_STATION_OPEN_ATTEMPTS) {
+        if (result.progress() == StationWorkflow.EnsureProgress.NEED_STATION_ITEM) {
+            if (currentCandidate.stationType() == SmeltingUtils.StationType.FURNACE && beginFurnacePrerequisiteCraft(client)) {
+                return;
+            }
             if (selectTargetCandidate(client, currentCandidateIndex + 1)) {
                 return;
             }
-            stopWithStatus(client, NodeStatus.FAILURE, "Unable to open " + currentCandidate.stationType().getLabel(), "Failed to open workstation");
+            handleTargetUnavailable(client, noStationMessage(currentCandidate));
+            return;
         }
+
+        if (result.progress() == StationWorkflow.EnsureProgress.FAILED) {
+            if (selectTargetCandidate(client, currentCandidateIndex + 1)) {
+                return;
+            }
+            handleTargetUnavailable(client, result.statusDetail());
+            return;
+        }
+
+        setStatus(NodeStatus.RUNNING, result.statusDetail());
+    }
+
+    private void tickTraveling(MinecraftClient client) {
+        tickSearchingStation(client);
+    }
+
+    private void tickPlacingStation(MinecraftClient client) {
+        tickSearchingStation(client);
+    }
+
+    private void tickTravelingToPlacement(MinecraftClient client) {
+        tickSearchingStation(client);
+    }
+
+    private void tickOpeningStation(MinecraftClient client) {
+        tickSearchingStation(client);
     }
 
     private void tickLoadingInput(MinecraftClient client) {
+        if (!ensureSmeltingStationReady(client)) {
+            return;
+        }
         AbstractFurnaceScreenHandler handler = getActiveStationHandler(client);
         if (handler == null || currentCandidate == null) {
             internalState = State.OPENING_STATION;
@@ -659,6 +493,9 @@ public class AutoSmeltNode extends AbstractPipelineNode {
     }
 
     private void tickLoadingFuel(MinecraftClient client) {
+        if (!ensureSmeltingStationReady(client)) {
+            return;
+        }
         AbstractFurnaceScreenHandler handler = getActiveStationHandler(client);
         if (handler == null || currentCandidate == null) {
             internalState = State.OPENING_STATION;
@@ -698,6 +535,9 @@ public class AutoSmeltNode extends AbstractPipelineNode {
     }
 
     private void tickWaitingCook(MinecraftClient client) {
+        if (!ensureSmeltingStationReady(client)) {
+            return;
+        }
         AbstractFurnaceScreenHandler handler = getActiveStationHandler(client);
         if (handler == null || currentCandidate == null) {
             internalState = State.OPENING_STATION;
@@ -769,6 +609,9 @@ public class AutoSmeltNode extends AbstractPipelineNode {
     }
 
     private void tickTakingOutput(MinecraftClient client) {
+        if (!ensureSmeltingStationReady(client)) {
+            return;
+        }
         AbstractFurnaceScreenHandler handler = getActiveStationHandler(client);
         if (handler == null || currentCandidate == null) {
             internalState = State.OPENING_STATION;
@@ -823,31 +666,17 @@ public class AutoSmeltNode extends AbstractPipelineNode {
 
     private void tickCleanup(MinecraftClient client) {
         closeStationScreenIfOpen(client);
-
-        BlockPos cleanupPos = placedStationPos != null ? placedStationPos : stationPos;
-        if (cleanupPos == null || placedStationType == null || !matchesStationBlock(client, cleanupPos, placedStationType)) {
-            clearPlacedStationState();
+        StationWorkflow.CleanupResult cleanupResult = stationWorkflow.tickCleanup(client, smeltingStationContext());
+        syncStationWorkflowState();
+        if (cleanupResult.progress() == StationWorkflow.CleanupProgress.COMPLETE) {
             stopWithStatus(client, NodeStatus.SUCCESS, "All done", "Task finished");
             return;
         }
-
-        BaritoneAPI.getProvider().getPrimaryBaritone().getCustomGoalProcess().setGoalAndPath(new GoalNear(cleanupPos, 2));
-        double distSq = client.player.getPos().squaredDistanceTo(Vec3d.ofCenter(cleanupPos));
-        if (distSq < 16.0) {
-            if (!BlockInteractionHelper.breakVisibleBlock(client, cleanupPos)) {
-                setStatus(NodeStatus.RUNNING, "Aligning to reclaim placed workstation...");
-                return;
-            }
-            if (client.world.getBlockState(cleanupPos).isAir()) {
-                clearPlacedStationState();
-                stationPos = null;
-                stopWithStatus(client, NodeStatus.SUCCESS, "All done, placed workstation reclaimed", "Task finished");
-            } else {
-                setStatus(NodeStatus.RUNNING, "Recycling placed workstation...");
-            }
-        } else {
-            setStatus(NodeStatus.RUNNING, "Returning to reclaim placed workstation...");
+        if (cleanupResult.progress() == StationWorkflow.CleanupProgress.FAILED) {
+            stopWithStatus(client, NodeStatus.FAILURE, cleanupResult.statusDetail(), cleanupResult.statusDetail());
+            return;
         }
+        setStatus(NodeStatus.RUNNING, cleanupResult.statusDetail());
     }
 
     private boolean beginFurnacePrerequisiteCraft(MinecraftClient client) {
@@ -915,7 +744,8 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             processedInputCount = 0;
             collectedOutputCount = 0;
             stationPos = null;
-            stationOpenAttempts = 0;
+            stationWorkflow.reset();
+            syncStationWorkflowState();
             idleTicks = 0;
             internalState = State.SEARCHING_STATION;
             stateTicks = 0;
@@ -987,31 +817,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         }
         Block block = client.world.getBlockState(pos).getBlock();
         return stationType.matchesBlock(block);
-    }
-
-    private BlockPos findNearbyCleanStation(MinecraftClient client, SmeltingUtils.StationType stationType) {
-        if (stationType == null) {
-            return null;
-        }
-
-        BlockPos playerPos = client.player.getBlockPos();
-        BlockPos best = null;
-        double bestDistSq = Double.MAX_VALUE;
-        for (BlockPos pos : BlockPos.iterate(
-            playerPos.add(-STATION_SEARCH_RADIUS, -6, -STATION_SEARCH_RADIUS),
-            playerPos.add(STATION_SEARCH_RADIUS, 6, STATION_SEARCH_RADIUS)
-        )) {
-            if (!matchesStationBlock(client, pos, stationType) || !isStationClean(client, pos)) {
-                continue;
-            }
-
-            double distSq = playerPos.getSquaredDistance(pos);
-            if (distSq < bestDistSq) {
-                bestDistSq = distSq;
-                best = pos.toImmutable();
-            }
-        }
-        return best;
     }
 
     private boolean isStationClean(MinecraftClient client, BlockPos pos) {
@@ -1139,94 +944,137 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         return bestSlot;
     }
 
-    private BlockPos findPlacementPos(MinecraftClient client) {
-        PlacementTarget placementTarget = getPlacementTarget(client);
-        return placementTarget != null ? placementTarget.placePos() : null;
-    }
-
-    private PlacementTarget getPlacementTarget(MinecraftClient client) {
-        if (client == null || client.player == null || client.world == null) {
-            return null;
-        }
-
-        if (plannedPlacementPos != null
-            && plannedPlacementStandPos != null
-            && isValidPlacementPos(client, plannedPlacementPos)
-            && canStandAt(client, plannedPlacementStandPos)) {
-            return new PlacementTarget(plannedPlacementPos, plannedPlacementStandPos);
-        }
-
-        BlockPos playerPos = client.player.getBlockPos();
-        PlacementTarget best = null;
-        double bestDistSq = Double.MAX_VALUE;
-
-        for (int y = -2; y <= 2; y++) {
-            for (int dx = -PLACEMENT_SEARCH_RADIUS; dx <= PLACEMENT_SEARCH_RADIUS; dx++) {
-                for (int dz = -PLACEMENT_SEARCH_RADIUS; dz <= PLACEMENT_SEARCH_RADIUS; dz++) {
-                    BlockPos placePos = playerPos.add(dx, y, dz);
-                    if (!isValidPlacementPos(client, placePos)) {
-                        continue;
-                    }
-
-                    BlockPos standPos = findPlacementStandPos(client, placePos);
-                    if (standPos == null) {
-                        continue;
-                    }
-
-                    double distSq = client.player.getPos().squaredDistanceTo(Vec3d.ofCenter(standPos));
-                    if (distSq < bestDistSq) {
-                        bestDistSq = distSq;
-                        best = new PlacementTarget(placePos.toImmutable(), standPos.toImmutable());
-                    }
-                }
+    private StationWorkflow.Context smeltingStationContext() {
+        return new StationWorkflow.Context() {
+            @Override
+            public Object owner() {
+                return AutoSmeltNode.this;
             }
-        }
 
-        return best;
-    }
-
-    private BlockPos findPlacementStandPos(MinecraftClient client, BlockPos placePos) {
-        if (client == null || placePos == null) {
-            return null;
-        }
-
-        BlockPos best = null;
-        double bestDistSq = Double.MAX_VALUE;
-        for (int y = -1; y <= 1; y++) {
-            for (Direction dir : Direction.Type.HORIZONTAL) {
-                BlockPos standPos = placePos.offset(dir).up(y);
-                if (!canStandAt(client, standPos)) {
-                    continue;
-                }
-
-                double distSq = client.player.getPos().squaredDistanceTo(Vec3d.ofCenter(standPos));
-                if (distSq < bestDistSq) {
-                    bestDistSq = distSq;
-                    best = standPos.toImmutable();
-                }
+            @Override
+            public String stationLabel() {
+                SmeltingUtils.StationType stationType = getWorkflowStationType();
+                return stationType != null ? stationType.getLabel() : "Workstation";
             }
+
+            @Override
+            public Block stationBlock() {
+                SmeltingUtils.StationType stationType = getWorkflowStationType();
+                return stationType != null ? stationType.getBlock() : Blocks.FURNACE;
+            }
+
+            @Override
+            public int searchRadius() {
+                return STATION_SEARCH_RADIUS;
+            }
+
+            @Override
+            public int placementSearchRadius() {
+                return PLACEMENT_SEARCH_RADIUS;
+            }
+
+            @Override
+            public StationUsePolicy usePolicy() {
+                return recycleWorkstation ? StationUsePolicy.OPPORTUNISTIC_RECLAIM : StationUsePolicy.OPPORTUNISTIC_LEAVE;
+            }
+
+            @Override
+            public boolean matchesOpenHandler(MinecraftClient client) {
+                AbstractFurnaceScreenHandler handler = getActiveStationHandler(client);
+                return handler != null && matchesHandler(handler, getWorkflowStationType());
+            }
+
+            @Override
+            public void closeOpenHandler(MinecraftClient client) {
+                closeStationScreenIfOpen(client);
+            }
+
+            @Override
+            public boolean isExistingStationUsable(MinecraftClient client, BlockPos pos) {
+                SmeltingUtils.StationType stationType = getWorkflowStationType();
+                return stationType != null && matchesStationBlock(client, pos, stationType) && isStationClean(client, pos);
+            }
+
+            @Override
+            public boolean hasStationItemAvailable(MinecraftClient client) {
+                return client != null && client.player != null && findWorkstationInventorySlot(client, getWorkflowStationType()) != -1;
+            }
+
+            @Override
+            public boolean ensureStationItemReady(MinecraftClient client) {
+                if (client == null || client.player == null || client.interactionManager == null) {
+                    return false;
+                }
+                if (!(client.player.currentScreenHandler instanceof PlayerScreenHandler handler)) {
+                    client.player.closeHandledScreen();
+                    setStatus(NodeStatus.RUNNING, "Returning to inventory before placing workstation...");
+                    return false;
+                }
+
+                SmeltingUtils.StationType stationType = getWorkflowStationType();
+                if (stationType == null) {
+                    return false;
+                }
+
+                int hotbarSlot = findWorkstationHotbarSlot(client, stationType);
+                if (hotbarSlot == -1) {
+                    int inventorySlot = findWorkstationInventorySlot(client, stationType);
+                    if (inventorySlot == -1) {
+                        return false;
+                    }
+
+                    int slotId = findPlayerInventorySlotId(handler, inventorySlot);
+                    if (slotId == -1) {
+                        stopWithStatus(client, NodeStatus.FAILURE, "Unable to access workstation slot", "Workstation slot unavailable");
+                        return false;
+                    }
+
+                    int targetHotbar = chooseStagingHotbarSlot(client, stationType.getItem());
+                    client.interactionManager.clickSlot(handler.syncId, slotId, targetHotbar, SlotActionType.SWAP, client.player);
+                    refreshHeldHotbarSlot(client, targetHotbar);
+                    setStatus(NodeStatus.RUNNING, "Moving " + stationType.getLabel() + " to hotbar...");
+                    return false;
+                }
+
+                return prepareHeldWorkstation(client, hotbarSlot, stationType);
+            }
+        };
+    }
+
+    private SmeltingUtils.StationType getWorkflowStationType() {
+        if (currentCandidate != null) {
+            return currentCandidate.stationType();
         }
-        return best;
+        return placedStationType;
     }
 
-    private boolean isValidPlacementPos(MinecraftClient client, BlockPos pos) {
-        return client != null
-            && client.world != null
-            && pos != null
-            && client.world.getBlockState(pos).isReplaceable()
-            && client.world.getFluidState(pos).isEmpty()
-            && client.world.getBlockState(pos.down()).isSolidBlock(client.world, pos.down());
+    private void syncStationWorkflowState() {
+        stationPos = stationWorkflow.getStationPos();
+        placedStationByUs = stationWorkflow.placedByUs();
+        placedStationPos = placedStationByUs ? stationPos : null;
+        if (placedStationByUs) {
+            placedStationType = getWorkflowStationType();
+        }
     }
 
-    private boolean canStandAt(MinecraftClient client, BlockPos pos) {
-        if (client == null || client.world == null || pos == null) {
+    private boolean ensureSmeltingStationReady(MinecraftClient client) {
+        StationWorkflow.EnsureResult result = stationWorkflow.tickEnsureReady(client, smeltingStationContext());
+        syncStationWorkflowState();
+        if (result.progress() == StationWorkflow.EnsureProgress.READY) {
+            return true;
+        }
+        if (result.progress() == StationWorkflow.EnsureProgress.NEED_STATION_ITEM) {
+            handleTargetUnavailable(client, noStationMessage(currentCandidate));
             return false;
         }
-        return client.world.getBlockState(pos).isReplaceable()
-            && client.world.getFluidState(pos).isEmpty()
-            && client.world.getBlockState(pos.up()).isReplaceable()
-            && client.world.getFluidState(pos.up()).isEmpty()
-            && client.world.getBlockState(pos.down()).isSolidBlock(client.world, pos.down());
+        if (result.progress() == StationWorkflow.EnsureProgress.FAILED) {
+            handleTargetUnavailable(client, result.statusDetail());
+            return false;
+        }
+        internalState = State.SEARCHING_STATION;
+        stateTicks = 0;
+        setStatus(NodeStatus.RUNNING, result.statusDetail());
+        return false;
     }
 
     private int findPlayerInventorySlotId(ScreenHandler handler, int inventoryIndex) {
@@ -1437,9 +1285,8 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         processedInputCount = 0;
         collectedOutputCount = 0;
         stationPos = null;
-        plannedPlacementPos = null;
-        plannedPlacementStandPos = null;
-        stationOpenAttempts = 0;
+        stationWorkflow.reset();
+        syncStationWorkflowState();
         idleTicks = 0;
         internalState = State.PREPARING_TARGET;
         stateTicks = 0;
@@ -1460,12 +1307,14 @@ public class AutoSmeltNode extends AbstractPipelineNode {
 
     private void stopWithStatus(MinecraftClient client, NodeStatus status, String logMsg, String actionbarMsg) {
         closeStationScreenIfOpen(client);
+        stationWorkflow.onStop(client);
+        syncStationWorkflowState();
+        BlockInteractionHelper.resetBlockBreaking(client);
         setStatus(status, logMsg);
         if (client != null && client.player != null && actionbarMsg != null) {
             client.player.sendMessage(Text.literal(actionbarMsg), true);
         }
         internalState = status == NodeStatus.SUCCESS ? State.SUCCESS : State.FAILURE;
-        BaritoneAPI.getProvider().getPrimaryBaritone().getPathingBehavior().cancelEverything();
     }
 
     private int estimateTimeoutTicks(MinecraftClient client) {
@@ -1505,13 +1354,13 @@ public class AutoSmeltNode extends AbstractPipelineNode {
     @Override
     public void onStop(MinecraftClient client) {
         closeStationScreenIfOpen(client);
+        stationWorkflow.onStop(client);
+        syncStationWorkflowState();
+        BlockInteractionHelper.resetBlockBreaking(client);
         if (furnaceCrafter != null) {
             furnaceCrafter.onStop(client);
             furnaceCrafter = null;
         }
-        plannedPlacementPos = null;
-        plannedPlacementStandPos = null;
-        BaritoneAPI.getProvider().getPrimaryBaritone().getPathingBehavior().cancelEverything();
         BotManagerMod.getInputLockManager().release(this);
         internalState = State.IDLE;
     }
@@ -1523,14 +1372,12 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         processedInputCount = 0;
         collectedOutputCount = 0;
         stateTicks = 0;
-        stationOpenAttempts = 0;
         idleTicks = 0;
         currentCandidates = List.of();
         currentCandidate = null;
         currentCandidateIndex = -1;
         stationPos = null;
-        plannedPlacementPos = null;
-        plannedPlacementStandPos = null;
+        stationWorkflow.reset();
         clearPlacedStationState();
         if (furnaceCrafter != null) {
             furnaceCrafter.reset();

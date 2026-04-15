@@ -1,6 +1,7 @@
 package dev.nhann.botmanager.nodes;
 
 import net.minecraft.client.MinecraftClient;
+import dev.nhann.botmanager.runtime.station.InteractionRangeResolver;
 import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.HitResult;
@@ -9,7 +10,8 @@ import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.RaycastContext;
 
 public final class BlockInteractionHelper {
-    private static final double AIM_POINT_OFFSET = 0.45D;
+    private static final double[] AIM_POINT_OFFSETS = { 0.0D, 0.32D, -0.32D, 0.48D, -0.48D };
+    private static BlockPos activeBreakingPos;
 
     private BlockInteractionHelper() {
     }
@@ -22,19 +24,71 @@ public final class BlockInteractionHelper {
         return findVisibleHitAfterFacing(client, pos) != null;
     }
 
+    public static boolean canBreakVisibleBlock(MinecraftClient client, BlockPos pos) {
+        if (client == null || client.player == null || pos == null) {
+            return false;
+        }
+
+        BlockHitResult hit = findVisibleHit(client, pos);
+        if (hit == null) {
+            return false;
+        }
+
+        double reachDistance = InteractionRangeResolver.getBlockInteractionRange(client);
+        return client.player.getEyePos().squaredDistanceTo(hit.getPos()) <= reachDistance * reachDistance;
+    }
+
+    public static boolean canInteractVisibleBlock(MinecraftClient client, BlockPos pos, double safetyMargin) {
+        if (client == null || client.player == null || pos == null) {
+            return false;
+        }
+        BlockHitResult hit = findVisibleHit(client, pos);
+        return hit != null && InteractionRangeResolver.isWithinBlockInteractionRange(client, hit.getPos(), safetyMargin);
+    }
+
     public static boolean breakVisibleBlock(MinecraftClient client, BlockPos pos) {
         if (client == null || client.player == null || client.world == null || client.interactionManager == null || pos == null) {
             return false;
+        }
+        if (client.world.getBlockState(pos).isAir()) {
+            resetBlockBreaking(client);
+            return true;
         }
 
         BlockHitResult hit = findVisibleHitAfterFacing(client, pos);
         if (hit == null) {
             return false;
         }
+        if (!canBreakHit(client, hit)) {
+            return false;
+        }
 
-        client.interactionManager.updateBlockBreakingProgress(pos, hit.getSide());
+        boolean targetChanged = activeBreakingPos == null || !activeBreakingPos.equals(pos);
+        boolean startedBreaking = false;
+        if (targetChanged) {
+            resetBlockBreaking(client);
+            startedBreaking = client.interactionManager.attackBlock(pos, hit.getSide());
+            activeBreakingPos = pos.toImmutable();
+        } else if (!client.interactionManager.isBreakingBlock()) {
+            startedBreaking = client.interactionManager.attackBlock(pos, hit.getSide());
+        }
+
+        boolean progressed = client.interactionManager.updateBlockBreakingProgress(pos, hit.getSide());
         client.player.swingHand(Hand.MAIN_HAND);
-        return true;
+        if (client.world.getBlockState(pos).isAir()) {
+            resetBlockBreaking(client);
+        } else {
+            activeBreakingPos = pos.toImmutable();
+        }
+        return startedBreaking || progressed || client.interactionManager.isBreakingBlock();
+    }
+
+    public static void resetBlockBreaking(MinecraftClient client) {
+        activeBreakingPos = null;
+        if (client == null || client.interactionManager == null) {
+            return;
+        }
+        client.interactionManager.cancelBlockBreaking();
     }
 
     public static BlockHitResult findVisibleHit(MinecraftClient client, BlockPos pos) {
@@ -76,15 +130,16 @@ public final class BlockInteractionHelper {
 
     private static Vec3d[] getBlockAimPoints(BlockPos pos) {
         Vec3d center = Vec3d.ofCenter(pos);
-        return new Vec3d[] {
-            center,
-            center.add(0, AIM_POINT_OFFSET, 0),
-            center.add(0, -AIM_POINT_OFFSET, 0),
-            center.add(AIM_POINT_OFFSET, 0, 0),
-            center.add(-AIM_POINT_OFFSET, 0, 0),
-            center.add(0, 0, AIM_POINT_OFFSET),
-            center.add(0, 0, -AIM_POINT_OFFSET)
-        };
+        Vec3d[] points = new Vec3d[AIM_POINT_OFFSETS.length * AIM_POINT_OFFSETS.length * AIM_POINT_OFFSETS.length];
+        int index = 0;
+        for (double yOffset : AIM_POINT_OFFSETS) {
+            for (double xOffset : AIM_POINT_OFFSETS) {
+                for (double zOffset : AIM_POINT_OFFSETS) {
+                    points[index++] = center.add(xOffset, yOffset, zOffset);
+                }
+            }
+        }
+        return points;
     }
 
     private static void applyPlayerRotation(MinecraftClient client, Vec3d targetVec) {
@@ -130,5 +185,12 @@ public final class BlockInteractionHelper {
 
     private static boolean matchesTarget(BlockHitResult hit, BlockPos targetPos) {
         return hit != null && hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(targetPos);
+    }
+
+    private static boolean canBreakHit(MinecraftClient client, BlockHitResult hit) {
+        return client != null
+            && client.player != null
+            && hit != null
+            && InteractionRangeResolver.isWithinBlockInteractionRange(client, hit.getPos(), 0.0D);
     }
 }

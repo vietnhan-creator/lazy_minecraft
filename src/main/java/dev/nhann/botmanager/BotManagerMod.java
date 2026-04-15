@@ -10,6 +10,8 @@ import dev.nhann.botmanager.nodes.SmeltingUtils;
 import dev.nhann.botmanager.orchestrator.AutoEatManager;
 import dev.nhann.botmanager.orchestrator.InputLockManager;
 import dev.nhann.botmanager.orchestrator.Orchestrator;
+import dev.nhann.botmanager.runtime.navigation.BaritoneNavigator;
+import dev.nhann.botmanager.runtime.navigation.NavigationController;
 import baritone.api.BaritoneAPI;
 import net.minecraft.item.Items;
 import java.util.Arrays;
@@ -33,6 +35,7 @@ public final class BotManagerMod implements ClientModInitializer {
     private static final Orchestrator ORCHESTRATOR = new Orchestrator();
     private static final AutoEatManager AUTO_EAT_MANAGER = new AutoEatManager();
     private static final InputLockManager INPUT_LOCK_MANAGER = new InputLockManager();
+    private static final NavigationController NAVIGATION_CONTROLLER = new BaritoneNavigator();
     private final long[] lastPressTimes = new long[4];
     private final boolean[] prevPressed = new boolean[4];
 
@@ -50,6 +53,10 @@ public final class BotManagerMod implements ClientModInitializer {
 
     public static InputLockManager getInputLockManager() {
         return INPUT_LOCK_MANAGER;
+    }
+
+    public static NavigationController getNavigationController() {
+        return NAVIGATION_CONTROLLER;
     }
 
     public static KeyBinding getOpenGuiKey() {
@@ -124,6 +131,7 @@ public final class BotManagerMod implements ClientModInitializer {
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
             ORCHESTRATOR.stop(client);
             INPUT_LOCK_MANAGER.clear();
+            NAVIGATION_CONTROLLER.cancelAll();
             ChestRegistry.clearSessionState();
             CraftingUtils.invalidateCatalogCache();
             SmeltingUtils.invalidateCatalogCache();
@@ -169,10 +177,12 @@ public final class BotManagerMod implements ClientModInitializer {
 
         if (client.player != null && client.player.isDead()) {
             INPUT_LOCK_MANAGER.clear();
+            NAVIGATION_CONTROLLER.cancelAll();
         }
 
         INPUT_LOCK_MANAGER.tick();
         AUTO_EAT_MANAGER.tick(client);
+        NAVIGATION_CONTROLLER.tick(client);
         ORCHESTRATOR.onTick(client);
         checkDoubleTapCancel(client);
     }
@@ -208,6 +218,7 @@ public final class BotManagerMod implements ClientModInitializer {
         var baritone = BaritoneAPI.getProvider().getPrimaryBaritone();
         baritone.getPathingBehavior().cancelEverything();
         baritone.getCustomGoalProcess().onLostControl();
+        NAVIGATION_CONTROLLER.cancelAll();
     }
 
     private void handleHotkeys(MinecraftClient client) {

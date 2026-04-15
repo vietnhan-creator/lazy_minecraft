@@ -24,6 +24,7 @@ dependencies {
     mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
     modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
     modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+    testImplementation "org.junit.jupiter:junit-jupiter:5.10.2"
     
     // Baritone (Official Build for 1.21.8)
     modImplementation name: 'baritone-api-fabric-1.15.0'
@@ -49,6 +50,10 @@ tasks.withType(JavaCompile).configureEach {
 }
 
 tasks.named("compileJava") {
+}
+
+tasks.named("test") {
+    useJUnitPlatform()
 }
 
 java {

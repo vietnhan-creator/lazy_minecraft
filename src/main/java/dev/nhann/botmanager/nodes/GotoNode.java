@@ -1,7 +1,11 @@
 package dev.nhann.botmanager.nodes;
 
-import baritone.api.BaritoneAPI;
 import baritone.api.pathing.goals.GoalNear;
+import dev.nhann.botmanager.BotManagerMod;
+import dev.nhann.botmanager.runtime.navigation.NavigationHandle;
+import dev.nhann.botmanager.runtime.navigation.NavigationListener;
+import dev.nhann.botmanager.runtime.navigation.NavigationRequest;
+import dev.nhann.botmanager.runtime.navigation.NavigationSessionState;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -11,19 +15,14 @@ import net.minecraft.util.math.Vec3d;
 
 @BotNode(type = "goto", displayName = "Go To", icon = "GO", category = "Navigation")
 public class GotoNode extends AbstractPipelineNode {
-    private static final int BARITONE_SETTLE_TICKS = 5;
-    private static final int STUCK_TICKS = 120;
-
     private int targetX;
     private int targetY;
     private int targetZ;
     private int toleranceBlocks = 1;
 
-    private int runningTicks;
-    private int doneConfirmationTicks;
-    private int stagnantTicks;
-    private double bestDistanceSq = Double.MAX_VALUE;
-    private BlockPos lastBlockPos = BlockPos.ORIGIN;
+    private NavigationHandle navigationHandle;
+    private NavigationSessionState latestNavigationState;
+    private String lastNavigationDetail = "Idle";
 
     public GotoNode() {
     }
@@ -43,74 +42,109 @@ public class GotoNode extends AbstractPipelineNode {
             return;
         }
 
-        setStatus(NodeStatus.RUNNING, "Starting Baritone path");
-        lastBlockPos = client.player.getBlockPos();
-        bestDistanceSq = distanceSq(client);
+        BlockPos goalPos = new BlockPos(targetX, targetY, targetZ);
+        navigationHandle = BotManagerMod.getNavigationController().start(
+            NavigationRequest.builder(this, new GoalNear(goalPos, toleranceBlocks), "Going to target")
+                .completionChecker(mc -> mc != null
+                    && mc.player != null
+                    && distanceSq(mc) <= (double) toleranceBlocks * (double) toleranceBlocks)
+                .distanceSqProvider(this::distanceSq)
+                .build(),
+            new NavigationListener() {
+                @Override
+                public void onCalculatingPath(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.CALCULATING_PATH;
+                    lastNavigationDetail = "Calculating path...";
+                }
 
-        BaritoneAPI.getProvider().getPrimaryBaritone()
-            .getCustomGoalProcess()
-            .setGoalAndPath(new GoalNear(new BlockPos(targetX, targetY, targetZ), toleranceBlocks));
+                @Override
+                public void onExecuting(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.EXECUTING;
+                    lastNavigationDetail = "Executing path...";
+                }
+
+                @Override
+                public void onReached(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.REACHED;
+                    lastNavigationDetail = "Reached target";
+                }
+
+                @Override
+                public void onStuck(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.STUCK;
+                    lastNavigationDetail = "Movement stalled";
+                }
+
+                @Override
+                public void onFailed(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.FAILED;
+                    lastNavigationDetail = "Baritone stopped before goal";
+                }
+
+                @Override
+                public void onInvalidated(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.INVALIDATED;
+                    lastNavigationDetail = "Goal became invalid";
+                }
+
+                @Override
+                public void onCancelled(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.CANCELLED;
+                    lastNavigationDetail = "Navigation cancelled";
+                }
+            }
+        );
+        setStatus(NodeStatus.RUNNING, lastNavigationDetail);
     }
 
     @Override
     public void onTick(MinecraftClient client) {
-        if (getStatus() != NodeStatus.RUNNING || client.player == null) {
+        if (getStatus() != NodeStatus.RUNNING || client.player == null || navigationHandle == null) {
             return;
         }
 
-        runningTicks++;
-        double currentDistanceSq = distanceSq(client);
-        boolean pathing = BaritoneAPI.getProvider().getPrimaryBaritone().getPathingBehavior().isPathing();
-
-        if (currentDistanceSq + 0.1D < bestDistanceSq) {
-            bestDistanceSq = currentDistanceSq;
-            stagnantTicks = 0;
-        } else {
-            stagnantTicks++;
-        }
-
-        BlockPos currentBlockPos = client.player.getBlockPos();
-        if (!currentBlockPos.equals(lastBlockPos)) {
-            lastBlockPos = currentBlockPos;
-            stagnantTicks = 0;
-        }
-
-        boolean withinTolerance = currentDistanceSq <= (double) toleranceBlocks * (double) toleranceBlocks;
-        if (runningTicks > BARITONE_SETTLE_TICKS && withinTolerance && !pathing) {
-            doneConfirmationTicks++;
-            if (doneConfirmationTicks >= BARITONE_SETTLE_TICKS) {
-                setStatus(NodeStatus.SUCCESS, "Reached target");
-            }
+        if (latestNavigationState == NavigationSessionState.REACHED) {
+            setStatus(NodeStatus.SUCCESS, "Reached target");
             return;
         }
-
-        doneConfirmationTicks = 0;
-
-        if (runningTicks > 40 && !withinTolerance && !pathing) {
-            setStatus(NodeStatus.FAILURE, "Baritone stopped before goal");
-            return;
-        }
-
-        if (stagnantTicks > STUCK_TICKS && !withinTolerance) {
+        if (latestNavigationState == NavigationSessionState.STUCK) {
             setStatus(NodeStatus.FAILURE, "Movement stalled");
             return;
         }
+        if (latestNavigationState == NavigationSessionState.FAILED) {
+            setStatus(NodeStatus.FAILURE, "Baritone stopped before goal");
+            return;
+        }
+        if (latestNavigationState == NavigationSessionState.INVALIDATED) {
+            setStatus(NodeStatus.FAILURE, "Goal became invalid");
+            return;
+        }
+        if (latestNavigationState == NavigationSessionState.CANCELLED) {
+            setStatus(NodeStatus.FAILURE, "Navigation cancelled");
+            return;
+        }
 
-        setStatus(NodeStatus.RUNNING, "Distance " + Math.round(Math.sqrt(currentDistanceSq)) + "m");
+        double currentDistanceSq = distanceSq(client);
+        if (latestNavigationState == NavigationSessionState.CALCULATING_PATH) {
+            setStatus(NodeStatus.RUNNING, "Calculating path...");
+        } else {
+            setStatus(NodeStatus.RUNNING, "Executing path... " + Math.round(Math.sqrt(currentDistanceSq)) + "m");
+        }
     }
 
     @Override
     public void onStop(MinecraftClient client) {
-        BaritoneAPI.getProvider().getPrimaryBaritone().getPathingBehavior().cancelEverything();
+        if (navigationHandle != null) {
+            BotManagerMod.getNavigationController().cancel(navigationHandle);
+            navigationHandle = null;
+        }
     }
 
     @Override
     public void reset() {
-        runningTicks = 0;
-        doneConfirmationTicks = 0;
-        stagnantTicks = 0;
-        bestDistanceSq = Double.MAX_VALUE;
-        lastBlockPos = BlockPos.ORIGIN;
+        navigationHandle = null;
+        latestNavigationState = null;
+        lastNavigationDetail = "Idle";
         setStatus(NodeStatus.IDLE, "Idle");
     }
 
