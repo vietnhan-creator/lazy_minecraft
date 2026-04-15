@@ -56,7 +56,7 @@ public class AutoCraftSettingsScreen extends Screen {
     }
 
     public AutoCraftSettingsScreen(Screen parent, AutoCraftNode node) {
-        super(Text.literal("Auto Craft Configuration"));
+        super(Text.literal("Auto Craft Settings"));
         this.parent = parent;
         this.node = node;
     }
@@ -94,10 +94,10 @@ public class AutoCraftSettingsScreen extends Screen {
         GuiRenderer.drawPanel(context, panel.x(), panel.y(), panel.width(), panel.height());
         GuiRenderer.drawOutline(context, panel.x(), panel.y(), panel.width(), panel.height(), GuiColors.ACCENT);
 
-        context.drawCenteredTextWithShadow(textRenderer, "Auto Craft Setup", panel.x() + panel.width() / 2, panel.y() + 10, GuiColors.ACCENT);
+        context.drawCenteredTextWithShadow(textRenderer, "Auto Craft Settings", panel.x() + panel.width() / 2, panel.y() + 10, GuiColors.ACCENT);
         drawWrappedText(
             context,
-            "Select targets on the left, then tune the active target here.",
+            "Choose craft targets on the left, then adjust the selected target here.",
             panel.x() + 16,
             panel.y() + 26,
             panel.width() - 32,
@@ -109,14 +109,14 @@ public class AutoCraftSettingsScreen extends Screen {
         renderBehaviorCard(context, behaviorCard, mouseX, mouseY);
         renderAdvancedCard(context, advancedCard, mouseX, mouseY);
 
-        context.drawText(textRenderer, "Esc: Save & Close", panel.x() + 16, panel.bottom() - 14, GuiColors.TEXT_MUTED, false);
+        context.drawText(textRenderer, "Esc to save and close", panel.x() + 16, panel.bottom() - 14, GuiColors.TEXT_MUTED, false);
     }
 
     private void renderGridCard(DrawContext context, Rect rect, int mouseX, int mouseY) {
         drawCard(context, rect, "Targets");
         drawWrappedText(
             context,
-            "Click a target to edit. Use + to add more.",
+            "Click a target to edit it. Use + to add another target.",
             rect.x() + 10,
             rect.y() + 28,
             rect.width() - 24,
@@ -173,11 +173,11 @@ public class AutoCraftSettingsScreen extends Screen {
                         textRenderer,
                         List.of(
                             Text.literal(describeItem(target.getItemId())),
-                            Text.literal("Mode: " + getTargetMode(target).getLabel()),
+                            Text.literal("Goal: " + getTargetMode(target).getLabel()),
                             Text.literal(getTargetMode(target) == CraftGoalMode.EXACT_COUNT
                                 ? "Amount: " + Math.max(1, target.getCraftCount())
-                                : "Craft until materials are exhausted"),
-                            Text.literal("Click to edit")
+                                : "Use all available materials"),
+                            Text.literal("Click to edit this target")
                         ),
                         mouseX,
                         mouseY
@@ -186,7 +186,7 @@ public class AutoCraftSettingsScreen extends Screen {
             } else {
                 context.drawCenteredTextWithShadow(textRenderer, "+", slotX + GRID_CELL_SIZE / 2, textRenderY, hovered ? GuiColors.ACCENT : GuiColors.TEXT_MUTED);
                 if (hovered) {
-                    context.drawTooltip(textRenderer, List.of(Text.literal("Add craft target")), mouseX, mouseY);
+                    context.drawTooltip(textRenderer, List.of(Text.literal("Add a new craft target")), mouseX, mouseY);
                 }
             }
         }
@@ -202,11 +202,11 @@ public class AutoCraftSettingsScreen extends Screen {
     }
 
     private void renderTargetCard(DrawContext context, Rect rect, int mouseX, int mouseY) {
-        drawCard(context, rect, "Target");
+        drawCard(context, rect, "Selected Target");
         CraftTarget target = getSelectedTarget();
         if (target == null) {
             context.drawCenteredTextWithShadow(textRenderer, "Select a target to edit", rect.x() + rect.width() / 2, rect.y() + 48, GuiColors.TEXT_MUTED);
-            context.drawCenteredTextWithShadow(textRenderer, "The selected item will show its mode here.", rect.x() + rect.width() / 2, rect.y() + 64, 0x88999999);
+            context.drawCenteredTextWithShadow(textRenderer, "Target settings will appear here.", rect.x() + rect.width() / 2, rect.y() + 64, 0x88999999);
             return;
         }
 
@@ -246,7 +246,7 @@ public class AutoCraftSettingsScreen extends Screen {
         } else {
             drawWrappedText(
                 context,
-                "This target will keep crafting until no valid recipe is craftable.",
+                "This target keeps crafting until there are no usable materials left.",
                 rect.x() + 10,
                 rect.y() + 82,
                 rect.width() - 20,
@@ -256,9 +256,9 @@ public class AutoCraftSettingsScreen extends Screen {
     }
 
     private void renderBehaviorCard(DrawContext context, Rect rect, int mouseX, int mouseY) {
-        drawCard(context, rect, "Behavior");
+        drawCard(context, rect, "General");
         Rect stopRect = new Rect(rect.x() + 10, rect.y() + 30, rect.width() - 20, 22);
-        renderLabeledRow(context, stopRect, "Stop on missing", node.isStopOnMissing() ? "ON" : "OFF", mouseX, mouseY, node.isStopOnMissing());
+        renderLabeledRow(context, stopRect, "Stop If Missing Items", UiText.toggle(node.isStopOnMissing()), mouseX, mouseY, node.isStopOnMissing());
     }
 
     private void renderAdvancedCard(DrawContext context, Rect rect, int mouseX, int mouseY) {
@@ -267,14 +267,21 @@ public class AutoCraftSettingsScreen extends Screen {
 
         Rect headerRect = getAdvancedHeaderRect(rect);
         boolean hovered = headerRect.contains(mouseX, mouseY);
-        context.drawText(textRenderer, advancedExpanded ? "Advanced -" : "Advanced +", headerRect.x() + 10, headerRect.y() + 7, hovered ? GuiColors.TEXT : GuiColors.TEXT_MUTED, false);
+        context.drawText(
+            textRenderer,
+            advancedExpanded ? "Hide Advanced Settings" : "Show Advanced Settings",
+            headerRect.x() + 10,
+            headerRect.y() + 7,
+            hovered ? GuiColors.TEXT : GuiColors.TEXT_MUTED,
+            false
+        );
 
         if (!advancedExpanded) {
             return;
         }
 
         Rect recycleRect = new Rect(rect.x() + 10, rect.y() + ADVANCED_HEADER_HEIGHT + 8, rect.width() - 20, 22);
-        renderLabeledRow(context, recycleRect, "Recycle table", node.isRecycleTable() ? "ON" : "OFF", mouseX, mouseY, node.isRecycleTable());
+        renderLabeledRow(context, recycleRect, "Reclaim Crafting Table", UiText.toggle(node.isRecycleTable()), mouseX, mouseY, node.isRecycleTable());
     }
 
     @Override
@@ -637,7 +644,7 @@ public class AutoCraftSettingsScreen extends Screen {
 
     private String targetBadgeLabel(CraftTarget target) {
         if (getTargetMode(target) == CraftGoalMode.UNTIL_MATERIALS_EXHAUSTED) {
-            return "ALL";
+            return "All";
         }
         return Integer.toString(Math.max(1, target.getCraftCount()));
     }

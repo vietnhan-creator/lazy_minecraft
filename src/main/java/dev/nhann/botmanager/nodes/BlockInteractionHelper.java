@@ -1,19 +1,27 @@
 package dev.nhann.botmanager.nodes;
 
-import java.lang.reflect.Field;
-import net.minecraft.client.MinecraftClient;
 import dev.nhann.botmanager.runtime.station.InteractionRangeResolver;
+import net.minecraft.client.MinecraftClient;
 import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.RaycastContext;
 
 public final class BlockInteractionHelper {
     private static final double[] AIM_POINT_OFFSETS = { 0.0D, 0.32D, -0.32D, 0.48D, -0.48D };
-    private static final Field LAST_YAW_FIELD = resolveEntityRotationField("lastYaw", "field_5982");
-    private static final Field LAST_PITCH_FIELD = resolveEntityRotationField("lastPitch", "field_6004");
+    private static final double[] FACE_AIM_OFFSETS = { 0.0D, 0.22D, -0.22D, 0.36D, -0.36D };
+    private static final double FACE_SURFACE_EPSILON = 1.0E-3D;
+    private static final Direction[] PLACEMENT_FACES = {
+        Direction.UP,
+        Direction.NORTH,
+        Direction.SOUTH,
+        Direction.WEST,
+        Direction.EAST,
+        Direction.DOWN
+    };
     private static BlockPos activeBreakingPos;
 
     private BlockInteractionHelper() {
@@ -24,7 +32,12 @@ public final class BlockInteractionHelper {
     }
 
     public static boolean faceBlock(MinecraftClient client, BlockPos pos) {
-        return findVisibleHitAfterFacing(client, pos) != null;
+        BlockHitResult hit = findVisibleHit(client, pos);
+        if (hit == null) {
+            return false;
+        }
+        applyPlayerRotation(client, hit.getPos());
+        return true;
     }
 
     public static boolean canBreakVisibleBlock(MinecraftClient client, BlockPos pos) {
@@ -49,8 +62,13 @@ public final class BlockInteractionHelper {
         return hit != null && InteractionRangeResolver.isWithinBlockInteractionRange(client, hit.getPos(), safetyMargin);
     }
 
+    public static boolean canPlaceBlock(MinecraftClient client, BlockPos placePos, double safetyMargin) {
+        return findPlacementHit(client, placePos, safetyMargin) != null;
+    }
+
     public static boolean breakVisibleBlock(MinecraftClient client, BlockPos pos) {
         if (client == null || client.player == null || client.world == null || client.interactionManager == null || pos == null) {
+            setAttackPressed(client, false);
             return false;
         }
         if (client.world.getBlockState(pos).isAir()) {
@@ -60,9 +78,11 @@ public final class BlockInteractionHelper {
 
         BlockHitResult hit = findVisibleHitAfterFacing(client, pos);
         if (hit == null) {
+            setAttackPressed(client, false);
             return false;
         }
         if (!canBreakHit(client, hit)) {
+            setAttackPressed(client, false);
             return false;
         }
 
@@ -77,17 +97,34 @@ public final class BlockInteractionHelper {
         }
 
         boolean progressed = client.interactionManager.updateBlockBreakingProgress(pos, hit.getSide());
-        client.player.swingHand(Hand.MAIN_HAND);
+        boolean activelyBreaking = startedBreaking || progressed || client.interactionManager.isBreakingBlock();
+        setAttackPressed(client, activelyBreaking);
+        if (startedBreaking) {
+            client.player.swingHand(Hand.MAIN_HAND);
+        }
         if (client.world.getBlockState(pos).isAir()) {
             resetBlockBreaking(client);
         } else {
             activeBreakingPos = pos.toImmutable();
         }
-        return startedBreaking || progressed || client.interactionManager.isBreakingBlock();
+        return activelyBreaking;
+    }
+
+    public static BlockHitResult findPlacementHitAfterFacing(MinecraftClient client, BlockPos placePos) {
+        BlockHitResult placementHit = findPlacementHit(client, placePos, 0.0D);
+        if (placementHit == null) {
+            return null;
+        }
+
+        applyPlayerRotation(client, placementHit.getPos());
+        return InteractionRangeResolver.isWithinBlockInteractionRange(client, placementHit.getPos(), 0.0D)
+            ? placementHit
+            : null;
     }
 
     public static void resetBlockBreaking(MinecraftClient client) {
         activeBreakingPos = null;
+        setAttackPressed(client, false);
         if (client == null || client.interactionManager == null) {
             return;
         }
@@ -116,19 +153,7 @@ public final class BlockInteractionHelper {
         }
 
         applyPlayerRotation(client, visibleHit.getPos());
-        BlockHitResult confirmedHit = raycast(client, client.player.getEyePos(), visibleHit.getPos());
-        if (matchesTarget(confirmedHit, pos)) {
-            return confirmedHit;
-        }
-
-        BlockHitResult retryHit = findVisibleHit(client, pos);
-        if (retryHit == null) {
-            return null;
-        }
-
-        applyPlayerRotation(client, retryHit.getPos());
-        confirmedHit = raycast(client, client.player.getEyePos(), retryHit.getPos());
-        return matchesTarget(confirmedHit, pos) ? confirmedHit : null;
+        return canBreakHit(client, visibleHit) ? visibleHit : null;
     }
 
     private static Vec3d[] getBlockAimPoints(BlockPos pos) {
@@ -167,37 +192,8 @@ public final class BlockInteractionHelper {
         if (client == null || client.player == null) {
             return;
         }
-        writeEntityRotationField(LAST_YAW_FIELD, client.player, targetYaw);
-        writeEntityRotationField(LAST_PITCH_FIELD, client.player, targetPitch);
-    }
-
-    private static Field resolveEntityRotationField(String... candidateNames) {
-        if (candidateNames == null) {
-            return null;
-        }
-
-        for (String candidateName : candidateNames) {
-            if (candidateName == null || candidateName.isBlank()) {
-                continue;
-            }
-            try {
-                Field field = net.minecraft.entity.Entity.class.getDeclaredField(candidateName);
-                field.setAccessible(true);
-                return field;
-            } catch (ReflectiveOperationException ignored) {
-            }
-        }
-        return null;
-    }
-
-    private static void writeEntityRotationField(Field field, net.minecraft.entity.Entity entity, float value) {
-        if (field == null || entity == null) {
-            return;
-        }
-        try {
-            field.setFloat(entity, value);
-        } catch (IllegalAccessException ignored) {
-        }
+        client.player.setHeadYaw(targetYaw);
+        client.player.setBodyYaw(targetYaw);
     }
 
     private static BlockHitResult raycast(MinecraftClient client, Vec3d start, Vec3d end) {
@@ -218,10 +214,90 @@ public final class BlockInteractionHelper {
         return hit != null && hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(targetPos);
     }
 
+    private static void setAttackPressed(MinecraftClient client, boolean pressed) {
+        if (client == null || client.options == null) {
+            return;
+        }
+        client.options.attackKey.setPressed(pressed);
+    }
+
     private static boolean canBreakHit(MinecraftClient client, BlockHitResult hit) {
         return client != null
             && client.player != null
             && hit != null
             && InteractionRangeResolver.isWithinBlockInteractionRange(client, hit.getPos(), 0.0D);
+    }
+
+    private static BlockHitResult findPlacementHit(MinecraftClient client, BlockPos placePos, double safetyMargin) {
+        if (client == null || client.player == null || client.world == null || placePos == null) {
+            return null;
+        }
+
+        Vec3d eyePos = client.player.getEyePos();
+        for (Direction side : PLACEMENT_FACES) {
+            BlockPos anchorPos = placePos.offset(side.getOpposite());
+            if (!canUsePlacementAnchor(client, anchorPos)) {
+                continue;
+            }
+
+            for (Vec3d aimPoint : getFaceAimPoints(anchorPos, side)) {
+                BlockHitResult hit = raycast(client, eyePos, aimPoint);
+                if (matchesFace(hit, anchorPos, side)
+                    && InteractionRangeResolver.isWithinBlockInteractionRange(client, hit.getPos(), safetyMargin)) {
+                    return hit;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean canUsePlacementAnchor(MinecraftClient client, BlockPos pos) {
+        if (client == null || client.world == null || pos == null) {
+            return false;
+        }
+
+        var state = client.world.getBlockState(pos);
+        return !state.isAir()
+            && !state.isReplaceable()
+            && client.world.getFluidState(pos).isEmpty();
+    }
+
+    private static Vec3d[] getFaceAimPoints(BlockPos pos, Direction face) {
+        Vec3d center = Vec3d.ofCenter(pos);
+        Vec3d normal = Vec3d.of(face.getVector()).multiply(0.5D - FACE_SURFACE_EPSILON);
+        Vec3d axisA;
+        Vec3d axisB;
+
+        switch (face.getAxis()) {
+            case X -> {
+                axisA = new Vec3d(0.0D, 1.0D, 0.0D);
+                axisB = new Vec3d(0.0D, 0.0D, 1.0D);
+            }
+            case Y -> {
+                axisA = new Vec3d(1.0D, 0.0D, 0.0D);
+                axisB = new Vec3d(0.0D, 0.0D, 1.0D);
+            }
+            case Z -> {
+                axisA = new Vec3d(1.0D, 0.0D, 0.0D);
+                axisB = new Vec3d(0.0D, 1.0D, 0.0D);
+            }
+            default -> throw new IllegalStateException("Unexpected axis: " + face.getAxis());
+        }
+
+        Vec3d[] points = new Vec3d[FACE_AIM_OFFSETS.length * FACE_AIM_OFFSETS.length];
+        int index = 0;
+        for (double offsetA : FACE_AIM_OFFSETS) {
+            for (double offsetB : FACE_AIM_OFFSETS) {
+                points[index++] = center
+                    .add(normal)
+                    .add(axisA.multiply(offsetA))
+                    .add(axisB.multiply(offsetB));
+            }
+        }
+        return points;
+    }
+
+    private static boolean matchesFace(BlockHitResult hit, BlockPos targetPos, Direction face) {
+        return matchesTarget(hit, targetPos) && hit.getSide() == face;
     }
 }

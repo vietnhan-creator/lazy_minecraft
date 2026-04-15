@@ -9,6 +9,7 @@ import dev.nhann.botmanager.chest.FilterProfile;
 import dev.nhann.botmanager.chest.FilterProfileRegistry;
 import dev.nhann.botmanager.config.BotManagerConfig;
 import dev.nhann.botmanager.config.ConfigManager;
+import dev.nhann.botmanager.nodes.NodeRegistry;
 import dev.nhann.botmanager.orchestrator.Orchestrator;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -276,7 +277,14 @@ public class ClickGuiScreen extends Screen {
         Orchestrator orchestrator = BotManagerMod.getOrchestrator();
         int statusY = y + height - (textRenderer.fontHeight + SPACING) * 3 - PADDING;
         context.drawText(textRenderer, "State", x + PADDING, statusY, GuiColors.TEXT_MUTED, false);
-        context.drawText(textRenderer, orchestrator.getState().name(), x + PADDING, statusY + textRenderer.fontHeight + SPACING, stateColor(orchestrator), false);
+        context.drawText(
+            textRenderer,
+            UiText.humanizeIdentifier(orchestrator.getState().name()),
+            x + PADDING,
+            statusY + textRenderer.fontHeight + SPACING,
+            stateColor(orchestrator),
+            false
+        );
         String nodeName = orchestrator.getCurrentNodeName();
         if (nodeName.length() > 20) nodeName = nodeName.substring(0, 17) + "...";
         context.drawText(textRenderer, nodeName, x + PADDING, statusY + (textRenderer.fontHeight + SPACING) * 2, GuiColors.TEXT, false);
@@ -300,11 +308,11 @@ public class ClickGuiScreen extends Screen {
         currentY += SPACING;
 
         Orchestrator orchestrator = BotManagerMod.getOrchestrator();
-        currentY += drawLabelValue(context, x, currentY, "Pipeline", orchestrator.getState().name());
+        currentY += drawLabelValue(context, x, currentY, "Pipeline Status", UiText.humanizeIdentifier(orchestrator.getState().name()));
         currentY += SPACING;
-        currentY += drawLabelValue(context, x, currentY, "Current node", orchestrator.getCurrentNodeName());
+        currentY += drawLabelValue(context, x, currentY, "Current Node", orchestrator.getCurrentNodeName());
         currentY += SPACING;
-        currentY += drawLabelValue(context, x, currentY, "Discovered chests", Integer.toString(ChestRegistry.getAll().size()));
+        currentY += drawLabelValue(context, x, currentY, "Known Containers", Integer.toString(ChestRegistry.getAll().size()));
         currentY += SECTION_GAP;
 
         int buttonW = (width - SPACING) / 2;
@@ -312,16 +320,16 @@ public class ClickGuiScreen extends Screen {
         drawActionButton(context, "action:stop", "Stop", x + buttonW + SPACING, currentY - ITEM_H, buttonW, mouseX, mouseY);
         currentY += SECTION_GAP;
 
-        currentY += drawHeading(context, x, currentY, "Active Pipeline");
-        currentY += drawActionButton(context, "action:node_editor", "Edit Pipeline", x, currentY, width, mouseX, mouseY);
+        currentY += drawHeading(context, x, currentY, "Pipeline");
+        currentY += drawActionButton(context, "action:node_editor", "Open Pipeline Editor", x, currentY, width, mouseX, mouseY);
         currentY += SPACING;
         
         List<dev.nhann.botmanager.nodes.PipelineNode> nodes = orchestrator.getGraph().getNodes();
         if (nodes.isEmpty()) {
-            currentY += drawTextLine(context, x + 8, currentY, "No nodes. Click Edit to add.", GuiColors.TEXT_MUTED);
+            currentY += drawTextLine(context, x + 8, currentY, "No nodes yet. Open the editor to add one.", GuiColors.TEXT_MUTED);
         } else {
             for (int i = 0; i < nodes.size(); i++) {
-                String line = (i + 1) + ". " + nodes.get(i).getClass().getSimpleName().replace("Node", "");
+                String line = (i + 1) + ". " + NodeRegistry.getDisplayNameFor(nodes.get(i));
                 currentY += drawTextLine(context, x + 8, currentY, line, GuiColors.TEXT);
             }
         }
@@ -362,7 +370,7 @@ public class ClickGuiScreen extends Screen {
             GuiRenderer.Rect searchRect = new GuiRenderer.Rect(x + PADDING, row2Y, searchW, ITEM_H);
             clickTargets.put("action:search", searchRect);
             
-            String displayText = (searchQueryManaged.isEmpty() && !searchFocused) ? "Search..." : searchQueryManaged;
+            String displayText = (searchQueryManaged.isEmpty() && !searchFocused) ? "Search containers..." : searchQueryManaged;
             if (searchFocused && (System.currentTimeMillis() / 500) % 2 == 0) displayText += "|";
             GuiRenderer.drawButton(context, textRenderer, searchRect, displayText, searchFocused, searchRect.contains(mouseX, mouseY));
 
@@ -471,7 +479,7 @@ public class ClickGuiScreen extends Screen {
         }
 
         if (entries.isEmpty()) {
-            currentY += drawTextLine(context, x + 8, currentY, "None found nearby for this filter.", GuiColors.TEXT_MUTED);
+            currentY += drawTextLine(context, x + 8, currentY, "No containers found for this filter.", GuiColors.TEXT_MUTED);
         } else {
             for (ChestEntry entry : entries) {
                 currentY += drawChestEntry(context, x, currentY, width, entry, mouseX, mouseY, isManaged);
@@ -488,7 +496,7 @@ public class ClickGuiScreen extends Screen {
         if (entry.isVirtual()) typeTag += " [Virtual]";
         currentY += drawTextLine(context, x, currentY, typeTag, GuiColors.TEXT_MUTED);
 
-        String name = isRenaming ? renamingValue.toString() + "_" : (entry.isRegistered() ? entry.getDisplayName() : "[Unregistered Container]");
+        String name = isRenaming ? renamingValue.toString() + "_" : (entry.isRegistered() ? entry.getDisplayName() : "Unregistered Container");
         int color = isRenaming ? GuiColors.ACCENT : (entry.hasCustomName() ? GuiColors.ACCENT : GuiColors.TEXT);
         
         // Make name clickable for renaming if registered
@@ -504,10 +512,10 @@ public class ClickGuiScreen extends Screen {
 
         int buttonY = currentY;
         if (!isManaged) {
-            drawActionButton(context, "chest:register:" + entry.getId(), "Register", x + 8, buttonY, 70, mouseX, mouseY);
+            drawActionButton(context, "chest:register:" + entry.getId(), "Add", x + 8, buttonY, 70, mouseX, mouseY);
         } else {
-            drawActionButton(context, "chest:go:" + entry.getId(), "Go to", x + 8, buttonY, 60, mouseX, mouseY);
-            drawActionButton(context, "chest:delete:" + entry.getId(), "Delete", x + 72, buttonY, 60, mouseX, mouseY);
+            drawActionButton(context, "chest:go:" + entry.getId(), "Visit", x + 8, buttonY, 60, mouseX, mouseY);
+            drawActionButton(context, "chest:delete:" + entry.getId(), "Remove", x + 72, buttonY, 60, mouseX, mouseY);
         }
 
         return (currentY - y) + ITEM_H + SPACING;
@@ -520,47 +528,47 @@ public class ClickGuiScreen extends Screen {
         
         currentY += drawSettingsRow(context, x, currentY, "Scan Radius", Integer.toString(ConfigManager.getScanRadius()), "setting:radius", mouseX, mouseY);
         currentY += SPACING;
-        currentY += drawSettingsRow(context, x, currentY, "Nametags", ConfigManager.isShowChestNametags() ? "ON" : "OFF", "setting:nametags", mouseX, mouseY);
+        currentY += drawSettingsRow(context, x, currentY, "Chest Labels", UiText.toggle(ConfigManager.isShowChestNametags()), "setting:nametags", mouseX, mouseY);
         currentY += SPACING;
-        currentY += drawSettingsRow(context, x, currentY, "Nametag Range", ConfigManager.getNametagRange() + "m", "setting:range", mouseX, mouseY);
+        currentY += drawSettingsRow(context, x, currentY, "Label Range", ConfigManager.getNametagRange() + "m", "setting:range", mouseX, mouseY);
         currentY += SPACING;
         currentY += SPACING;
 
         currentY += drawHeading(context, x, currentY, "Auto Eat");
         currentY += SPACING;
-        currentY += drawSettingsRow(context, x, currentY, "Auto Eat", ConfigManager.isAutoEat() ? "ON" : "OFF", "setting:auto_eat", mouseX, mouseY);
+        currentY += drawSettingsRow(context, x, currentY, "Auto Eat", UiText.toggle(ConfigManager.isAutoEat()), "setting:auto_eat", mouseX, mouseY);
         currentY += SPACING;
-        
+
         if (ConfigManager.isAutoEat()) {
             BotManagerConfig.AutoEatMode mode = ConfigManager.getAutoEatMode();
-            currentY += drawSettingsRow(context, x, currentY, "Mode", mode.name(), "setting:autoeat_mode", mouseX, mouseY);
+            currentY += drawSettingsRow(context, x, currentY, "Mode", mode.getLabel(), "setting:autoeat_mode", mouseX, mouseY);
             currentY += SPACING;
-            
+
             if (mode == BotManagerConfig.AutoEatMode.THRESHOLD) {
-                currentY += drawSettingsRow(context, x, currentY, "Food Trigger", ConfigManager.getHungerThreshold() + "/20", "setting:autoeat_hunger", mouseX, mouseY);
+                currentY += drawSettingsRow(context, x, currentY, "Hunger At", ConfigManager.getHungerThreshold() + "/20", "setting:autoeat_hunger", mouseX, mouseY);
                 currentY += SPACING;
             } else if (mode == BotManagerConfig.AutoEatMode.HP_BASED) {
-                currentY += drawSettingsRow(context, x, currentY, "HP Threshold", ConfigManager.getHpThreshold() + " HP", "setting:autoeat_hp", mouseX, mouseY);
+                currentY += drawSettingsRow(context, x, currentY, "Health At", ConfigManager.getHpThreshold() + " HP", "setting:autoeat_hp", mouseX, mouseY);
                 currentY += SPACING;
             }
         }
         currentY += SPACING;
-        
-        currentY += drawHotkeyButton(context, x, currentY, "Open GUI", BotManagerMod.getOpenGuiKey(), mouseX, mouseY);
+
+        currentY += drawHotkeyButton(context, x, currentY, "Open Menu", BotManagerMod.getOpenGuiKey(), mouseX, mouseY);
         currentY += SPACING;
-        currentY += drawHotkeyButton(context, x, currentY, "Toggle pipeline", BotManagerMod.getTogglePipelineKey(), mouseX, mouseY);
+        currentY += drawHotkeyButton(context, x, currentY, "Toggle Run", BotManagerMod.getTogglePipelineKey(), mouseX, mouseY);
         currentY += SPACING;
-        currentY += drawHotkeyButton(context, x, currentY, "Scan chests", BotManagerMod.getScanChestsKey(), mouseX, mouseY);
+        currentY += drawHotkeyButton(context, x, currentY, "Scan Nearby", BotManagerMod.getScanChestsKey(), mouseX, mouseY);
         currentY += SECTION_GAP;
 
-        currentY += drawActionButton(context, "action:reload", "Reload Config", x, currentY, 140, mouseX, mouseY);
+        currentY += drawActionButton(context, "action:reload", "Reload Settings", x, currentY, 140, mouseX, mouseY);
         currentY += SPACING;
-        currentY += drawActionButton(context, "action:save", "Save Now", x, currentY, 140, mouseX, mouseY);
+        currentY += drawActionButton(context, "action:save", "Save Settings", x, currentY, 140, mouseX, mouseY);
         currentY += SPACING;
-        currentY += drawActionButton(context, "action:node_editor", "Node Editor", x, currentY, 140, mouseX, mouseY);
+        currentY += drawActionButton(context, "action:node_editor", "Open Editor", x, currentY, 140, mouseX, mouseY);
         currentY += SECTION_GAP;
 
-        currentY += drawHeading(context, x, currentY, "Filter Profiles");
+        currentY += drawHeading(context, x, currentY, "Item Filters");
         for (FilterProfile profile : FilterProfileRegistry.getAll()) {
             String mode = profile.isWhitelist() ? "Whitelist" : "Blacklist";
             currentY += drawTextLine(context, x, currentY, profile.getName() + "  [" + mode + "]", GuiColors.TEXT);
@@ -582,7 +590,7 @@ public class ClickGuiScreen extends Screen {
     private int drawHotkeyButton(DrawContext context, int x, int y, String label, KeyBinding binding, int mouseX, int mouseY) {
         String keyName = binding.getBoundKeyLocalizedText().getString();
         if (pendingKeyBinding == binding) {
-            keyName = "> Press Key <";
+            keyName = "Press a Key";
         }
         
         String id = "hotkey:" + binding.getTranslationKey();
@@ -676,7 +684,7 @@ public class ClickGuiScreen extends Screen {
             if (entry != null) {
                 if (!ChestRegistry.isEntryAvailableInCurrentWorld(entry, client)) {
                     if (client.player != null) {
-                        client.player.sendMessage(Text.literal("Container is in another dimension or world scope."), true);
+                        client.player.sendMessage(Text.literal("Container is in another dimension or world."), true);
                     }
                     return;
                 }

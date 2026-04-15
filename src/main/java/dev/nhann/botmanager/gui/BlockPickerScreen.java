@@ -7,10 +7,12 @@ import net.minecraft.item.ItemStack;
 import net.minecraft.registry.Registries;
 import net.minecraft.text.Text;
 import net.minecraft.util.Identifier;
+import net.minecraft.util.math.MathHelper;
 import org.lwjgl.glfw.GLFW;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.function.Consumer;
 
 public class BlockPickerScreen extends Screen {
@@ -68,7 +70,7 @@ public class BlockPickerScreen extends Screen {
     private record BlockEntry(String id, ItemStack stack, String displayName) {}
 
     public BlockPickerScreen(Screen parent, Consumer<String> onSelect) {
-        super(Text.literal("Select Block"));
+        super(Text.literal("Choose Mining Block"));
         this.parent = parent;
         this.onSelect = onSelect;
     }
@@ -93,11 +95,28 @@ public class BlockPickerScreen extends Screen {
         if (searchText.isEmpty()) {
             filteredEntries = new ArrayList<>(allEntries);
         } else {
-            String q = searchText.toLowerCase();
+            String q = searchText.toLowerCase(Locale.ROOT);
             filteredEntries = allEntries.stream()
-                .filter(e -> e.displayName.toLowerCase().contains(q) || e.id.contains(q))
+                .filter(e -> e.displayName.toLowerCase(Locale.ROOT).contains(q) || e.id.contains(q))
                 .toList();
         }
+        clampScroll();
+    }
+
+    private int getGridWindowHeight() {
+        return 220 - 75;
+    }
+
+    private int getMaxScroll() {
+        int cols = 5;
+        int size = 40;
+        int totalRows = (int) Math.ceil((double) filteredEntries.size() / cols);
+        int totalHeight = totalRows * size;
+        return Math.max(0, totalHeight - getGridWindowHeight());
+    }
+
+    private void clampScroll() {
+        scrollAmount = MathHelper.clamp(scrollAmount, 0, getMaxScroll());
     }
 
     @Override
@@ -112,8 +131,8 @@ public class BlockPickerScreen extends Screen {
         
         // Title and Header
         int gx = mx + 10, gy = my + 60;
-        context.drawCenteredTextWithShadow(textRenderer, "Block Picker", mx + mw / 2, my + 8, GuiColors.ACCENT);
-        context.drawText(textRenderer, "Mining Targets", mx + 12, gy - 12, GuiColors.TEXT_MUTED, false);
+        context.drawCenteredTextWithShadow(textRenderer, "Choose Mining Block", mx + mw / 2, my + 8, GuiColors.ACCENT);
+        context.drawText(textRenderer, "Suggested Blocks", mx + 12, gy - 12, GuiColors.TEXT_MUTED, false);
         
         // Search bar label and input
         int sbY = my + 25;
@@ -123,19 +142,20 @@ public class BlockPickerScreen extends Screen {
         context.fill(mx + 10, sbY, mx + mw - 10, sbY + 16, GuiColors.BG_LIGHT);
         GuiRenderer.drawOutline(context, mx + 10, sbY, mw - 20, 16, sbBorder);
         
-        String displaySearch = searchText;
-        if ((System.currentTimeMillis() / 500) % 2 == 0) displaySearch += "|";
-        context.drawText(textRenderer, displaySearch, mx + 15, sbY + 4, GuiColors.TEXT, false);
+        String displaySearch = searchText.isBlank() ? "Search blocks..." : searchText;
+        int searchColor = searchText.isBlank() ? GuiColors.TEXT_MUTED : GuiColors.TEXT;
+        if (!searchText.isBlank() && (System.currentTimeMillis() / 500) % 2 == 0) {
+            displaySearch += "|";
+        }
+        context.drawText(textRenderer, displaySearch, mx + 15, sbY + 4, searchColor, false);
         
         // Grid Viewport
         int cols = 5;
         int size = 40;
-        int gridWindowHeight = mh - 75; // Area between header/search and footer
-        
-        // Calculate max scroll
+        int gridWindowHeight = getGridWindowHeight();
         int totalRows = (int) Math.ceil((double) filteredEntries.size() / cols);
         int totalHeight = totalRows * size;
-        int maxScroll = Math.max(0, totalHeight - gridWindowHeight);
+        int maxScroll = getMaxScroll();
         
         // Render items with scroll offset
         context.enableScissor(mx, gy, mx + mw, gy + gridWindowHeight);
@@ -166,7 +186,7 @@ public class BlockPickerScreen extends Screen {
             context.fill(scrollbarX, sbHandleY, scrollbarX + 2, sbHandleY + sbH, GuiColors.ACCENT); // Handle
         }
         
-        context.drawText(textRenderer, "Esc: Back", mx + 10, my + mh - 12, GuiColors.TEXT_MUTED, false);
+        context.drawText(textRenderer, "Esc to go back", mx + 10, my + mh - 12, GuiColors.TEXT_MUTED, false);
     }
 
     @Override
@@ -178,8 +198,25 @@ public class BlockPickerScreen extends Screen {
             }
             return true;
         }
+        if (keyCode == GLFW.GLFW_KEY_DELETE) {
+            if (!searchText.isEmpty()) {
+                searchText = "";
+                updateFilter();
+            }
+            return true;
+        }
+        if (hasControlDown() && keyCode == GLFW.GLFW_KEY_V) {
+            String clipboard = client != null && client.keyboard != null ? client.keyboard.getClipboard() : "";
+            if (clipboard != null && !clipboard.isEmpty()) {
+                searchText += clipboard;
+                updateFilter();
+            }
+            return true;
+        }
         if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
-            client.setScreen(parent);
+            if (client != null) {
+                client.setScreen(parent);
+            }
             return true;
         }
         return super.keyPressed(keyCode, scanCode, modifiers);
@@ -187,6 +224,14 @@ public class BlockPickerScreen extends Screen {
 
     @Override
     public boolean charTyped(char chr, int modifiers) {
+        if (!Character.isLetterOrDigit(chr)
+            && !Character.isSpaceChar(chr)
+            && chr != ':'
+            && chr != '_'
+            && chr != '-'
+            && chr != '/') {
+            return super.charTyped(chr, modifiers);
+        }
         searchText += chr;
         updateFilter();
         return true;
@@ -194,14 +239,7 @@ public class BlockPickerScreen extends Screen {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
-        int cols = 5;
-        int size = 40;
-        int gridWindowHeight = 220 - 75; 
-        int totalRows = (int) Math.ceil((double) filteredEntries.size() / cols);
-        int totalHeight = totalRows * size;
-        int maxScroll = Math.max(0, totalHeight - gridWindowHeight);
-
-        scrollAmount = net.minecraft.util.math.MathHelper.clamp(scrollAmount - verticalAmount * 20, 0, maxScroll);
+        scrollAmount = MathHelper.clamp(scrollAmount - verticalAmount * 20, 0, getMaxScroll());
         return true;
     }
 
@@ -218,11 +256,13 @@ public class BlockPickerScreen extends Screen {
             int x = gx + c * size;
             int y = (int) (gy + r * size - scrollAmount);
             
-            if (y + size < gy || y > gy + (mh - 75)) continue;
+            if (y + size < gy || y > gy + getGridWindowHeight()) continue;
             
             if (mouseX >= x && mouseX < x + size && mouseY >= y && mouseY < y + size) {
                 onSelect.accept(filteredEntries.get(i).id);
-                client.setScreen(parent);
+                if (client != null) {
+                    client.setScreen(parent);
+                }
                 return true;
             }
         }

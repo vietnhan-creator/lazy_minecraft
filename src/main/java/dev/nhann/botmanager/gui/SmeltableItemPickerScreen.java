@@ -40,7 +40,7 @@ public class SmeltableItemPickerScreen extends Screen {
     }
 
     public SmeltableItemPickerScreen(Screen parent, SmeltingUtils.StationMode stationMode, Consumer<String> onSelect) {
-        super(Text.literal("Select Smeltable Item"));
+        super(Text.literal("Choose Smelting Input"));
         this.parent = parent;
         this.stationMode = stationMode != null ? stationMode : SmeltingUtils.StationMode.AUTO;
         this.onSelect = onSelect;
@@ -114,18 +114,19 @@ public class SmeltableItemPickerScreen extends Screen {
 
         GuiRenderer.drawPanel(context, panelX, panelY, PICKER_WIDTH, PICKER_HEIGHT);
         GuiRenderer.drawOutline(context, panelX, panelY, PICKER_WIDTH, PICKER_HEIGHT, GuiColors.ACCENT);
-        context.drawCenteredTextWithShadow(textRenderer, "Auto Smelt Picker", panelX + PICKER_WIDTH / 2, panelY + 8, GuiColors.ACCENT);
-        context.drawText(textRenderer, "Mode: " + stationMode.getLabel(), panelX + 12, panelY + 24, GuiColors.TEXT_MUTED, false);
+        context.drawCenteredTextWithShadow(textRenderer, "Choose Smelting Input", panelX + PICKER_WIDTH / 2, panelY + 8, GuiColors.ACCENT);
+        context.drawText(textRenderer, "Station Mode: " + stationMode.getLabel(), panelX + 12, panelY + 24, GuiColors.TEXT_MUTED, false);
 
         int searchY = panelY + 38;
         context.fill(panelX + 10, searchY, panelX + PICKER_WIDTH - 10, searchY + 16, GuiColors.BG_LIGHT);
         GuiRenderer.drawOutline(context, panelX + 10, searchY, PICKER_WIDTH - 20, 16, GuiColors.ACCENT);
 
-        String displaySearch = searchText;
-        if ((System.currentTimeMillis() / 500) % 2 == 0) {
+        String displaySearch = searchText.isBlank() ? "Search items..." : searchText;
+        int searchColor = searchText.isBlank() ? GuiColors.TEXT_MUTED : GuiColors.TEXT;
+        if (!searchText.isBlank() && (System.currentTimeMillis() / 500) % 2 == 0) {
             displaySearch += "|";
         }
-        context.drawText(textRenderer, displaySearch, panelX + 15, searchY + 4, GuiColors.TEXT, false);
+        context.drawText(textRenderer, displaySearch, panelX + 15, searchY + 4, searchColor, false);
 
         int gridX = panelX + 10;
         int gridY = panelY + GRID_TOP_OFFSET;
@@ -157,8 +158,8 @@ public class SmeltableItemPickerScreen extends Screen {
                     textRenderer,
                     List.of(
                         Text.literal(filteredEntries.get(i).displayName),
-                        Text.literal("Output: " + filteredEntries.get(i).outputName),
-                        Text.literal("Stations: " + formatStations(filteredEntries.get(i).stations))
+                        Text.literal("Result: " + filteredEntries.get(i).outputName),
+                        Text.literal("Available In: " + formatStations(filteredEntries.get(i).stations))
                     ),
                     mouseX,
                     mouseY
@@ -175,7 +176,7 @@ public class SmeltableItemPickerScreen extends Screen {
             context.fill(scrollbarX, handleY, scrollbarX + 2, handleY + handleHeight, GuiColors.ACCENT);
         }
 
-        context.drawText(textRenderer, "Esc: Back", panelX + 10, panelY + PICKER_HEIGHT - 12, GuiColors.TEXT_MUTED, false);
+        context.drawText(textRenderer, "Esc to go back", panelX + 10, panelY + PICKER_HEIGHT - 12, GuiColors.TEXT_MUTED, false);
     }
 
     private String formatStations(Set<SmeltingUtils.StationType> stations) {

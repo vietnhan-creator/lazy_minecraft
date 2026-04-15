@@ -33,9 +33,19 @@ public class BotManagerConfig {
     private String foodPriority = "LOW_SATURATION";
 
     public enum AutoEatMode {
-        EFFICIENT,
-        THRESHOLD,
-        HP_BASED
+        EFFICIENT("Efficient"),
+        THRESHOLD("Hunger Threshold"),
+        HP_BASED("Health Threshold");
+
+        private final String label;
+
+        AutoEatMode(String label) {
+            this.label = label;
+        }
+
+        public String getLabel() {
+            return label;
+        }
     }
 
     public int getFormatVersion() {

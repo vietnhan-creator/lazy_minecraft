@@ -6,11 +6,9 @@ import dev.nhann.botmanager.runtime.station.StationUsePolicy;
 import dev.nhann.botmanager.runtime.station.StationWorkflow;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import net.minecraft.block.Blocks;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.screen.ingame.InventoryScreen;
@@ -25,17 +23,13 @@ import net.minecraft.screen.PlayerScreenHandler;
 import net.minecraft.screen.slot.Slot;
 import net.minecraft.screen.slot.SlotActionType;
 import net.minecraft.text.Text;
-import net.minecraft.util.Hand;
 import net.minecraft.util.Identifier;
-import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Direction;
-import net.minecraft.util.math.Vec3d;
 
 @BotNode(
     type = "autocraft",
     displayName = "Auto Craft",
-    icon = "⚒",
+    icon = "CR",
     category = "Automation"
 )
 public class AutoCraftNode extends AbstractPipelineNode {
@@ -166,11 +160,8 @@ public class AutoCraftNode extends AbstractPipelineNode {
     private int dependencyDepth = 0;
     private final StationWorkflow tableWorkflow = new StationWorkflow(BotManagerMod.getNavigationController());
 
-    private BlockPos tablePos = null;
     private int stateTicks = 0;
     private int outputWaitTicks = 0;
-    private boolean placedTableByUs = false;
-    private BlockPos placedTablePos = null;
 
     // Getters and Setters for UI and Serialization
     public List<CraftTarget> getTargets() {
@@ -293,6 +284,7 @@ public class AutoCraftNode extends AbstractPipelineNode {
         InputLockManager lockManager = dev.nhann.botmanager.BotManagerMod.getInputLockManager();
         if (!lockManager.tryAcquire(this, InputLockManager.Priority.NORMAL)) {
             setStatus(NodeStatus.RUNNING, "Paused: Awaiting Input Lock...");
+            pauseForInputLock();
             return;
         }
         lockManager.refresh(this);
@@ -357,7 +349,6 @@ public class AutoCraftNode extends AbstractPipelineNode {
         }
 
         StationWorkflow.EnsureResult result = tableWorkflow.tickEnsureReady(client, craftingTableContext());
-        syncTableWorkflowState();
 
         if (result.progress() == StationWorkflow.EnsureProgress.READY) {
             internalState = State.CLICKING_RECIPE;
@@ -387,22 +378,6 @@ public class AutoCraftNode extends AbstractPipelineNode {
         }
 
         setStatus(NodeStatus.RUNNING, result.statusDetail());
-    }
-
-    private void tickTraveling(MinecraftClient client) {
-        tickSearchingTable(client);
-    }
-
-    private void tickPlacingTable(MinecraftClient client) {
-        tickSearchingTable(client);
-    }
-
-    private void tickTravelingToPlacement(MinecraftClient client) {
-        tickSearchingTable(client);
-    }
-
-    private void tickOpeningTable(MinecraftClient client) {
-        tickSearchingTable(client);
     }
 
     private void tickClickingRecipe(MinecraftClient client) {
@@ -587,7 +562,6 @@ public class AutoCraftNode extends AbstractPipelineNode {
     private void tickCleanup(MinecraftClient client) {
         closeCraftingScreenIfOpen(client);
         StationWorkflow.CleanupResult cleanupResult = tableWorkflow.tickCleanup(client, craftingTableContext());
-        syncTableWorkflowState();
         if (cleanupResult.progress() == StationWorkflow.CleanupProgress.COMPLETE) {
             stopWithStatus(client, NodeStatus.SUCCESS, "All done", "Task finished");
             return;
@@ -821,7 +795,6 @@ public class AutoCraftNode extends AbstractPipelineNode {
         tablePrerequisiteCandidate = null;
         prerequisiteReason = PrerequisiteReason.TARGET_MATERIALS;
         tableWorkflow.reset();
-        syncTableWorkflowState();
         internalState = State.PREPARING;
         stateTicks = 0;
         outputWaitTicks = 0;
@@ -997,15 +970,8 @@ public class AutoCraftNode extends AbstractPipelineNode {
         };
     }
 
-    private void syncTableWorkflowState() {
-        tablePos = tableWorkflow.getStationPos();
-        placedTableByUs = tableWorkflow.placedByUs();
-        placedTablePos = placedTableByUs ? tablePos : null;
-    }
-
     private boolean ensureCraftingTableReadyForUse(MinecraftClient client) {
         StationWorkflow.EnsureResult result = tableWorkflow.tickEnsureReady(client, craftingTableContext());
-        syncTableWorkflowState();
         if (result.progress() == StationWorkflow.EnsureProgress.READY) {
             return true;
         }
@@ -1458,7 +1424,6 @@ public class AutoCraftNode extends AbstractPipelineNode {
     private void stopWithStatus(MinecraftClient client, NodeStatus status, String logMsg, String actionbarMsg) {
         closeCraftingScreenIfOpen(client);
         tableWorkflow.onStop(client);
-        syncTableWorkflowState();
         BlockInteractionHelper.resetBlockBreaking(client);
         setStatus(status, logMsg);
         if (client.player != null && actionbarMsg != null) {
@@ -1467,11 +1432,14 @@ public class AutoCraftNode extends AbstractPipelineNode {
         internalState = status == NodeStatus.SUCCESS ? State.SUCCESS : State.FAILURE;
     }
 
+    private void pauseForInputLock() {
+        BotManagerMod.getNavigationController().cancelOwner(this);
+    }
+
     @Override
     public void onStop(MinecraftClient client) {
         closeCraftingScreenIfOpen(client);
         tableWorkflow.onStop(client);
-        syncTableWorkflowState();
         BlockInteractionHelper.resetBlockBreaking(client);
         if (prerequisiteCrafter != null) {
             prerequisiteCrafter.onStop(client);
@@ -1495,12 +1463,9 @@ public class AutoCraftNode extends AbstractPipelineNode {
         prerequisiteCrafter = null;
         prerequisiteSummary = "";
         prerequisiteReason = PrerequisiteReason.TARGET_MATERIALS;
-        tablePos = null;
         tableWorkflow.reset();
         stateTicks = 0;
         outputWaitTicks = 0;
-        placedTableByUs = false;
-        placedTablePos = null;
         dependencyDepth = Math.max(0, dependencyDepth);
         setStatus(NodeStatus.IDLE, "Idle");
     }
@@ -1711,7 +1676,7 @@ public class AutoCraftNode extends AbstractPipelineNode {
 
         if (rawValue instanceof Map<?, ?> rawMap) {
             Object itemIdValue = rawMap.get("itemId");
-            if (!(itemIdValue instanceof String itemId)) {
+            if (!(itemIdValue instanceof String)) {
                 itemIdValue = rawMap.get("id");
             }
             if (itemIdValue instanceof String itemId) {
@@ -1791,3 +1756,4 @@ public class AutoCraftNode extends AbstractPipelineNode {
         return fallback;
     }
 }
+

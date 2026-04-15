@@ -11,10 +11,10 @@ public class StoreNode extends AbstractChestTransferNode {
     @Override
     public List<NodeSetting> getSettings() {
         return List.of(
-            new NodeSetting("chestId", "Chest", NodeSetting.Kind.SELECT, "Target chest", chestId, chestSelectOptions()),
+            new NodeSetting("chestId", "Container", NodeSetting.Kind.SELECT, "Target chest", chestId, chestSelectOptions()),
             new NodeSetting(
                 "filterProfileId",
-                "Filter",
+                "Item Filter",
                 NodeSetting.Kind.SELECT,
                 "Filter profile",
                 filterProfileId,

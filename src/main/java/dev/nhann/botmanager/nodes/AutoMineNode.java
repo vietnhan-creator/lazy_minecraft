@@ -15,7 +15,6 @@ import net.minecraft.client.MinecraftClient;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
 import net.minecraft.registry.Registries;
-import net.minecraft.util.Hand;
 import net.minecraft.util.Identifier;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.HitResult;
@@ -36,7 +35,7 @@ import java.util.Set;
 @BotNode(
     type = "automine",
     displayName = "Auto Mine",
-    icon = "⛏",
+    icon = "MI",
     category = "Mining"
 )
 public class AutoMineNode extends AbstractPipelineNode {
@@ -45,9 +44,7 @@ public class AutoMineNode extends AbstractPipelineNode {
     private static final int AUTO_SEARCH_VERTICAL_RADIUS = 16;
     private static final int AUTO_SEARCH_EXPLORE_STEP_BLOCKS = 48;
     private static final int AUTO_SEARCH_EXPLORE_WAYPOINT_RADIUS = 6;
-    private static final int AUTO_SEARCH_TARGET_APPROACH_RADIUS = 1;
-    private static final int AUTO_SEARCH_MINING_RETRY_TICKS = 8;
-    private static final double AUTO_SEARCH_MINING_DISTANCE_SQ = 25.0;
+    private static final double SPECIFIC_BLOCK_APPROACH_DISTANCE_SQ = 25.0D;
     private static final int AUTO_SEARCH_TARGET_IGNORE_TICKS = 60;
     private static final int NAVIGATION_SETTLE_TICKS = 5;
 
@@ -113,11 +110,9 @@ public class AutoMineNode extends AbstractPipelineNode {
     private Vec3d miningReturnPos = null;
     private ItemEntity currentTargetItem = null;
     private BlockPos currentTargetPos = null;
-    private int autoSearchIdleTicks = 0;
     private int autoSearchOriginX;
     private int autoSearchOriginZ;
     private BlockPos currentExploreWaypoint = null;
-    private int currentExploreWaypointTicks = 0;
     private int autoSearchExploreGridX = 0;
     private int autoSearchExploreGridZ = 0;
     private int autoSearchExploreDirX = 1;
@@ -132,6 +127,9 @@ public class AutoMineNode extends AbstractPipelineNode {
     private boolean originalRenderPath;
     private boolean originalEchoCommands;
     private boolean originalAllowBreak;
+    private boolean originalAutoToolSetting;
+    private boolean originalExploreForBlocks;
+    private boolean originalLegitMine;
 
     @Override
     public void onStart(MinecraftClient client) {
@@ -147,7 +145,6 @@ public class AutoMineNode extends AbstractPipelineNode {
         autoSearchOriginX = client.player.getBlockX();
         autoSearchOriginZ = client.player.getBlockZ();
         currentExploreWaypoint = null;
-        currentExploreWaypointTicks = 0;
         autoSearchExploreGridX = 0;
         autoSearchExploreGridZ = 0;
         autoSearchExploreDirX = 1;
@@ -164,6 +161,9 @@ public class AutoMineNode extends AbstractPipelineNode {
         originalRenderPath = settings.renderPath.value;
         originalEchoCommands = settings.echoCommands.value;
         originalAllowBreak = settings.allowBreak.value;
+        originalAutoToolSetting = settings.autoTool.value;
+        originalExploreForBlocks = settings.exploreForBlocks.value;
+        originalLegitMine = settings.legitMine.value;
 
         settings.chatControl.value = false;
         settings.renderPath.value = true;
@@ -198,10 +198,10 @@ public class AutoMineNode extends AbstractPipelineNode {
                     startNavigation(
                         NavigationRequest.builder(this, new GoalNear(targetPos, 3), "Mining target")
                             .completionChecker(mc -> mc != null
-                                && mc.player != null
-                                && mc.player.getPos().squaredDistanceTo(Vec3d.ofCenter(targetPos)) <= AUTO_SEARCH_MINING_DISTANCE_SQ)
-                            .invalidationChecker(mc -> mode == MineMode.SPECIFIC_BLOCK && mc != null && mc.world != null
-                                && mc.world.getBlockState(targetPos).isAir())
+                                && (mode == MineMode.SPECIFIC_BLOCK
+                                    ? isSpecificBlockReadyToMine(mc, targetPos)
+                                    : mc.player != null
+                                        && mc.player.getPos().squaredDistanceTo(Vec3d.ofCenter(targetPos)) <= SPECIFIC_BLOCK_APPROACH_DISTANCE_SQ))
                             .distanceSqProvider(mc -> mc.player.getPos().squaredDistanceTo(Vec3d.ofCenter(targetPos)))
                             .settleTicks(NAVIGATION_SETTLE_TICKS)
                             .build()
@@ -228,8 +228,7 @@ public class AutoMineNode extends AbstractPipelineNode {
             dev.nhann.botmanager.orchestrator.InputLockManager lockManager = dev.nhann.botmanager.BotManagerMod.getInputLockManager();
             if (!lockManager.tryAcquire(this, dev.nhann.botmanager.orchestrator.InputLockManager.Priority.NORMAL)) {
                 setStatus(NodeStatus.RUNNING, "Paused: Awaiting Input Lock...");
-                // Ensure we stop attacking if we lost the lock
-                if (client.options != null) client.options.attackKey.setPressed(false);
+                pauseForInputLock(client);
                 return;
             }
             lockManager.refresh(this);
@@ -278,6 +277,7 @@ public class AutoMineNode extends AbstractPipelineNode {
         navigationHandle = null;
         latestNavigationState = null;
         var baritone = BaritoneAPI.getProvider().getPrimaryBaritone();
+        baritone.getMineProcess().cancel();
         baritone.getExploreProcess().onLostControl();
         baritone.getCustomGoalProcess().onLostControl();
         baritone.getPathingBehavior().cancelEverything();
@@ -291,8 +291,8 @@ public class AutoMineNode extends AbstractPipelineNode {
     }
 
     private void tickTraveling(MinecraftClient client) {
-        if (mode == MineMode.AUTO_SEARCH) {
-            tickAutoSearchTraveling(client);
+        if (mode == MineMode.SPECIFIC_BLOCK && navigationHandle == null && latestNavigationState == null) {
+            startSpecificBlockNavigation();
             return;
         }
 
@@ -317,6 +317,11 @@ public class AutoMineNode extends AbstractPipelineNode {
                 return;
             }
             if (navigationState == NavigationSessionState.STUCK || navigationState == NavigationSessionState.FAILED) {
+                if (mode == MineMode.SPECIFIC_BLOCK && isNearSpecificBlockTarget(client)) {
+                    clearNavigationState();
+                    startMining(client);
+                    return;
+                }
                 clearNavigationState();
                 stopWithStatus(client, NodeStatus.FAILURE, "Failed to reach target", "Navigation failed");
                 return;
@@ -357,10 +362,8 @@ public class AutoMineNode extends AbstractPipelineNode {
             reportAutoSearchProgress(trackedItemCount);
         }
 
-        // Rotation Locking
-        if (mode == MineMode.SPECIFIC_BLOCK) {
-            faceBlock(client, new BlockPos(MathHelper.floor(targetX), MathHelper.floor(targetY), MathHelper.floor(targetZ)));
-        } else if (mode == MineMode.DIRECTIONAL) {
+        // Only directional mode needs an external rotation lock here.
+        if (mode == MineMode.DIRECTIONAL) {
             applyPlayerRotation(client, (float) mineYaw, (float) minePitch);
         }
 
@@ -594,11 +597,40 @@ public class AutoMineNode extends AbstractPipelineNode {
         }
     }
 
+    private boolean isSpecificBlockReadyToMine(MinecraftClient client, BlockPos targetPos) {
+        if (client == null || targetPos == null) {
+            return false;
+        }
+        if (BlockInteractionHelper.canBreakVisibleBlock(client, targetPos)) {
+            return true;
+        }
+        return shouldWaitAtSpecificBlockTarget(client, targetPos);
+    }
+
+    private boolean shouldWaitAtSpecificBlockTarget(MinecraftClient client, BlockPos targetPos) {
+        return isNearSpecificBlockTarget(client, targetPos)
+            && client != null
+            && client.world != null
+            && (continuousMining || client.world.getBlockState(targetPos).isAir());
+    }
+
+    private boolean isNearSpecificBlockTarget(MinecraftClient client) {
+        return isNearSpecificBlockTarget(client, new BlockPos(MathHelper.floor(targetX), MathHelper.floor(targetY), MathHelper.floor(targetZ)));
+    }
+
+    private boolean isNearSpecificBlockTarget(MinecraftClient client, BlockPos targetPos) {
+        return client != null
+            && client.player != null
+            && targetPos != null
+            && client.player.getPos().squaredDistanceTo(Vec3d.ofCenter(targetPos)) <= SPECIFIC_BLOCK_APPROACH_DISTANCE_SQ;
+    }
+
     @Override
     public void onStop(MinecraftClient client) {
         BotManagerMod.getNavigationController().cancelOwner(this);
         navigationHandle = null;
         latestNavigationState = null;
+        BaritoneAPI.getProvider().getPrimaryBaritone().getMineProcess().cancel();
         BaritoneAPI.getProvider().getPrimaryBaritone().getExploreProcess().onLostControl();
         BaritoneAPI.getProvider().getPrimaryBaritone().getCustomGoalProcess().onLostControl();
         BaritoneAPI.getProvider().getPrimaryBaritone().getPathingBehavior().cancelEverything();
@@ -614,6 +646,9 @@ public class AutoMineNode extends AbstractPipelineNode {
         settings.renderPath.value = originalRenderPath;
         settings.echoCommands.value = originalEchoCommands;
         settings.allowBreak.value = originalAllowBreak;
+        settings.autoTool.value = originalAutoToolSetting;
+        settings.exploreForBlocks.value = originalExploreForBlocks;
+        settings.legitMine.value = originalLegitMine;
     }
 
     @Override
@@ -634,11 +669,9 @@ public class AutoMineNode extends AbstractPipelineNode {
         miningReturnPos = null;
         currentTargetItem = null;
         currentTargetPos = null;
-        autoSearchIdleTicks = 0;
         autoSearchOriginX = 0;
         autoSearchOriginZ = 0;
         currentExploreWaypoint = null;
-        currentExploreWaypointTicks = 0;
         autoSearchExploreGridX = 0;
         autoSearchExploreGridZ = 0;
         autoSearchExploreDirX = 1;
@@ -816,10 +849,6 @@ public class AutoMineNode extends AbstractPipelineNode {
         return BlockInteractionHelper.isBlockVisible(client, pos);
     }
 
-    private boolean faceBlock(MinecraftClient client, BlockPos pos) {
-        return BlockInteractionHelper.faceBlock(client, pos);
-    }
-
     private void applyPlayerRotation(MinecraftClient client, float targetYaw, float targetPitch) {
         if (client == null || client.player == null) {
             return;
@@ -898,21 +927,60 @@ public class AutoMineNode extends AbstractPipelineNode {
     @Override
     public List<NodeSetting> getSettings() {
         List<NodeSetting> settings = new ArrayList<>();
-        settings.add(new NodeSetting("mode", "Mode", NodeSetting.Kind.ENUM, "Mining mode", mode.name(), List.of("AUTO_SEARCH", "SPECIFIC_BLOCK", "DIRECTIONAL")));
-        settings.add(new NodeSetting("autoTool", "Auto Tool", NodeSetting.Kind.BOOLEAN, "Auto-swap tools", autoTool, List.of()));
+        settings.add(new NodeSetting(
+            "mode",
+            "Mining Strategy",
+            NodeSetting.Kind.ENUM,
+            "How this node approaches and mines blocks",
+            mode.name(),
+            List.of(
+                NodeSetting.option("AUTO_SEARCH", "Search Nearby"),
+                NodeSetting.option("SPECIFIC_BLOCK", "Exact Block"),
+                NodeSetting.option("DIRECTIONAL", "Fixed Direction")
+            )
+        ));
+        settings.add(new NodeSetting(
+            "autoTool",
+            "Auto Tool Swap",
+            NodeSetting.Kind.BOOLEAN,
+            "Automatically switch to the best tool",
+            autoTool,
+            List.of()
+        ));
 
         if (mode == MineMode.AUTO_SEARCH) {
-            settings.add(new NodeSetting("targetBlockId", "Target Block", NodeSetting.Kind.BLOCK_PICKER, "Choose block to mine", targetBlockId, List.of()));
+            settings.add(new NodeSetting(
+                "targetBlockId",
+                "Target Block",
+                NodeSetting.Kind.BLOCK_PICKER,
+                "Choose which block type to search for nearby",
+                targetBlockId,
+                List.of()
+            ));
         } else {
             settings.add(new NodeSetting("targetX", mode == MineMode.DIRECTIONAL ? "Start X" : "Target X", NodeSetting.Kind.DOUBLE, "", targetX, List.of()));
             settings.add(new NodeSetting("targetY", mode == MineMode.DIRECTIONAL ? "Start Y" : "Target Y", NodeSetting.Kind.DOUBLE, "", targetY, List.of()));
             settings.add(new NodeSetting("targetZ", mode == MineMode.DIRECTIONAL ? "Start Z" : "Target Z", NodeSetting.Kind.DOUBLE, "", targetZ, List.of()));
-            settings.add(new NodeSetting("SET_POS", "Select My Pos", NodeSetting.Kind.ACTION, "", "SET", List.of()));
+            settings.add(new NodeSetting("SET_POS", "Use Current Position", NodeSetting.Kind.ACTION, "", "SET", List.of()));
             if (mode == MineMode.SPECIFIC_BLOCK) {
-                settings.add(new NodeSetting("SET_TARGET", "Select Target", NodeSetting.Kind.ACTION, "", "SET", List.of()));
-                settings.add(new NodeSetting("continuousMining", "Continuous (OneBlock)", NodeSetting.Kind.BOOLEAN, "Keep mining if block reappears", continuousMining, List.of()));
+                settings.add(new NodeSetting("SET_TARGET", "Use Targeted Block", NodeSetting.Kind.ACTION, "", "SET", List.of()));
+                settings.add(new NodeSetting(
+                    "continuousMining",
+                    "Continuous Mining",
+                    NodeSetting.Kind.BOOLEAN,
+                    "Keep waiting for the same block to reappear",
+                    continuousMining,
+                    List.of()
+                ));
                 if (continuousMining) {
-                    settings.add(new NodeSetting("noBlockTimeout", "Idle Stop Timeout", NodeSetting.Kind.INTEGER, "Seconds without block", noBlockTimeout, List.of()));
+                    settings.add(new NodeSetting(
+                        "noBlockTimeout",
+                        "Idle Timeout",
+                        NodeSetting.Kind.INTEGER,
+                        "Seconds to wait with no target block",
+                        noBlockTimeout,
+                        List.of()
+                    ));
                 }
             }
             
@@ -921,10 +989,10 @@ public class AutoMineNode extends AbstractPipelineNode {
                 settings.add(new NodeSetting("collectionRange", "Collection Range", NodeSetting.Kind.INTEGER, "Blocks", collectionRange, List.of()));
             }
             if (mode == MineMode.DIRECTIONAL) {
-                settings.add(new NodeSetting("noBlockTimeout", "Idle Stop Timeout", NodeSetting.Kind.INTEGER, "Seconds without a block ahead", noBlockTimeout, List.of()));
+                settings.add(new NodeSetting("noBlockTimeout", "Idle Timeout", NodeSetting.Kind.INTEGER, "Seconds without a block ahead", noBlockTimeout, List.of()));
                 settings.add(new NodeSetting("mineYaw", "Yaw", NodeSetting.Kind.DOUBLE, "Degrees", mineYaw, List.of()));
                 settings.add(new NodeSetting("minePitch", "Pitch", NodeSetting.Kind.DOUBLE, "Degrees", minePitch, List.of()));
-                settings.add(new NodeSetting("SET_YAW", "Set to Current Rotation", NodeSetting.Kind.ACTION, "", "SET", List.of()));
+                settings.add(new NodeSetting("SET_YAW", "Use Current Rotation", NodeSetting.Kind.ACTION, "", "SET", List.of()));
             }
         }
 
@@ -933,14 +1001,48 @@ public class AutoMineNode extends AbstractPipelineNode {
             stopOptions.add(0, "TARGET_COUNT");
         }
 
-        settings.add(new NodeSetting("stopCondition", "Stop Condition", NodeSetting.Kind.ENUM, "Overall stop logic", stopCondition.name(), stopOptions));
+        settings.add(new NodeSetting(
+            "stopCondition",
+            "Stop When",
+            NodeSetting.Kind.ENUM,
+            "Overall stop logic",
+            stopCondition.name(),
+            stopOptions.stream()
+                .map(option -> switch (option) {
+                    case "TARGET_COUNT" -> NodeSetting.option(option, "Target Count");
+                    case "TIMEOUT" -> NodeSetting.option(option, "Time Limit");
+                    case "INVENTORY_FULL" -> NodeSetting.option(option, "Inventory Full");
+                    default -> option;
+                })
+                .toList()
+        ));
         
         if (stopCondition == StopCondition.TARGET_COUNT && mode == MineMode.AUTO_SEARCH) {
-            settings.add(new NodeSetting("targetValue", "Target", NodeSetting.Kind.INTEGER, "Count", targetValue, List.of()));
-            settings.add(new NodeSetting("targetUnit", "Unit", NodeSetting.Kind.ENUM, "Unit", targetUnit.name(), List.of("ITEM", "STACK")));
+            settings.add(new NodeSetting("targetValue", "Target Amount", NodeSetting.Kind.INTEGER, "Count", targetValue, List.of()));
+            settings.add(new NodeSetting(
+                "targetUnit",
+                "Count By",
+                NodeSetting.Kind.ENUM,
+                "Unit",
+                targetUnit.name(),
+                List.of(
+                    NodeSetting.option("ITEM", "Items"),
+                    NodeSetting.option("STACK", "Stacks")
+                )
+            ));
         } else if (stopCondition == StopCondition.TIMEOUT) {
-            settings.add(new NodeSetting("timeoutValue", "Max Activity Time", NodeSetting.Kind.INTEGER, "Work limit", timeoutValue, List.of()));
-            settings.add(new NodeSetting("timeUnit", "Time Unit", NodeSetting.Kind.ENUM, "Unit", timeUnit.name(), List.of("MINUTES", "SECONDS")));
+            settings.add(new NodeSetting("timeoutValue", "Time Limit", NodeSetting.Kind.INTEGER, "Work limit", timeoutValue, List.of()));
+            settings.add(new NodeSetting(
+                "timeUnit",
+                "Time Unit",
+                NodeSetting.Kind.ENUM,
+                "Unit",
+                timeUnit.name(),
+                List.of(
+                    NodeSetting.option("MINUTES", "Minutes"),
+                    NodeSetting.option("SECONDS", "Seconds")
+                )
+            ));
         }
         
         return settings;
@@ -1038,7 +1140,8 @@ public class AutoMineNode extends AbstractPipelineNode {
     }
 
     private void startStableAutoSearch(MinecraftClient client) {
-        if (resolveTargetBlock() == null) {
+        Block targetBlock = resolveTargetBlock();
+        if (targetBlock == null) {
             stopWithStatus(client, NodeStatus.FAILURE, "Unknown target block: " + targetBlockId, "Invalid target block");
             return;
         }
@@ -1056,21 +1159,15 @@ public class AutoMineNode extends AbstractPipelineNode {
             miningStartedTick = elapsedTicks;
         }
 
-        if (!isAutoSearchTargetValid(client)) {
-            ignoreAutoSearchTarget(currentTargetPos);
-            currentTargetPos = null;
-        }
+        configureAutoSearchBaritoneSettings();
+        clearNavigationState();
 
-        if (currentTargetPos == null && !acquireAutoSearchTarget(client)) {
+        if (!acquireAutoSearchTarget(client)) {
             startAutoSearchExplore(client);
             return;
         }
 
-        if (currentTargetPos != null && canMineAutoSearchTarget(client)) {
-            enterAutoSearchMining(client, "Mining " + describeTargetBlock() + "...");
-        } else {
-            startTravelingToAutoSearchTarget();
-        }
+        startBaritoneAutoSearchMining(client, targetBlock, "Mining " + describeTargetBlock() + "...");
     }
 
     private void tickAutoSearchMining(MinecraftClient client) {
@@ -1078,76 +1175,53 @@ public class AutoMineNode extends AbstractPipelineNode {
             return;
         }
 
-        if (!isAutoSearchTargetValid(client)) {
-            ignoreAutoSearchTarget(currentTargetPos);
-            currentTargetPos = null;
-        }
-
-        if (currentTargetPos == null && !acquireAutoSearchTarget(client)) {
-            startAutoSearchExplore(client);
+        Block targetBlock = resolveTargetBlock();
+        if (targetBlock == null) {
+            stopWithStatus(client, NodeStatus.FAILURE, "Unknown target block: " + targetBlockId, "Invalid target block");
             return;
         }
 
-        if (currentTargetPos == null) {
-            return;
-        }
+        configureAutoSearchBaritoneSettings();
 
-        if (!canMineAutoSearchTarget(client)) {
-            blockedTargetTicks++;
-            if (blockedTargetTicks >= AUTO_SEARCH_MINING_RETRY_TICKS) {
-                blockedTargetTicks = 0;
-                startTravelingToAutoSearchTarget();
-            } else {
-                setStatus(NodeStatus.RUNNING, "Adjusting aim on " + describeTargetBlock() + "...");
+        if (isBaritoneAutoSearchMiningActive()) {
+            if (autoTool) {
+                BlockState visibleTargetState = currentTargetPos != null && client.world.getBlockState(currentTargetPos).isOf(targetBlock)
+                    ? client.world.getBlockState(currentTargetPos)
+                    : null;
+                if (visibleTargetState != null && !visibleTargetState.isAir()) {
+                    selectBestTool(client, visibleTargetState);
+                }
             }
+            lastBlockFoundTick = elapsedTicks;
+            setStatus(NodeStatus.RUNNING, "Mining " + describeTargetBlock() + "...");
             return;
         }
 
-        BlockState state = client.world.getBlockState(currentTargetPos);
-        if (state.isAir()) {
-            ignoreAutoSearchTarget(currentTargetPos);
-            BlockInteractionHelper.resetBlockBreaking(client);
-            currentTargetPos = null;
-            return;
-        }
+        BlockPos previousTarget = currentTargetPos != null ? currentTargetPos.toImmutable() : null;
+        currentTargetPos = null;
 
-        lastBlockFoundTick = elapsedTicks;
-        autoSearchIdleTicks = 0;
-        blockedTargetTicks = 0;
-
-        if (autoTool) {
-            selectBestTool(client, state);
-        }
-
-        if (!BlockInteractionHelper.breakVisibleBlock(client, currentTargetPos)) {
-            blockedTargetTicks++;
-            if (blockedTargetTicks >= BLOCKED_TARGET_TIMEOUT_TICKS) {
-                ignoreAutoSearchTarget(currentTargetPos);
+        if (acquireAutoSearchTarget(client)) {
+            if (previousTarget != null
+                && previousTarget.equals(currentTargetPos)
+                && isAutoSearchTargetValid(client)) {
+                ignoreAutoSearchTarget(previousTarget);
                 currentTargetPos = null;
-                blockedTargetTicks = 0;
-                startAutoSearchExplore(client);
-                return;
+                if (!acquireAutoSearchTarget(client)) {
+                    startAutoSearchExplore(client);
+                    return;
+                }
             }
-            if (blockedTargetTicks >= AUTO_SEARCH_MINING_RETRY_TICKS) {
-                blockedTargetTicks = 0;
-                startTravelingToAutoSearchTarget();
-            } else {
-                setStatus(NodeStatus.RUNNING, "Adjusting aim on " + describeTargetBlock() + "...");
-            }
+            startBaritoneAutoSearchMining(client, targetBlock, "Moving in to mine " + describeTargetBlock() + "...");
             return;
         }
 
-        blockedTargetTicks = 0;
-        setStatus(NodeStatus.RUNNING, "Mining " + describeTargetBlock() + "...");
+        startAutoSearchExplore(client);
     }
 
     private void tickAutoSearchExploring(MinecraftClient client) {
         if (client.player == null || client.world == null) {
             return;
         }
-
-        autoSearchIdleTicks++;
-        currentExploreWaypointTicks++;
 
         if (currentExploreWaypoint == null) {
             issueNextAutoSearchExploreWaypoint(client);
@@ -1172,54 +1246,11 @@ public class AutoMineNode extends AbstractPipelineNode {
         clearNavigationState();
 
         if (acquireAutoSearchTarget(client)) {
-            if (canMineAutoSearchTarget(client)) {
-                enterAutoSearchMining(client, "Found " + describeTargetBlock() + ", starting to mine...");
-            } else {
-                startTravelingToAutoSearchTarget();
-            }
+            startBaritoneAutoSearchMining(client, resolveTargetBlock(), "Found " + describeTargetBlock() + ", moving in to mine...");
             return;
         }
 
         issueNextAutoSearchExploreWaypoint(client);
-    }
-
-    private void tickAutoSearchTraveling(MinecraftClient client) {
-        if (client.player == null || client.world == null) {
-            return;
-        }
-
-        if (!isAutoSearchTargetValid(client)) {
-            ignoreAutoSearchTarget(currentTargetPos);
-            currentTargetPos = null;
-            startAutoSearchExplore(client);
-            return;
-        }
-
-        NavigationSessionState navigationState = currentNavigationState();
-        if (navigationState == NavigationSessionState.CALCULATING_PATH) {
-            setStatus(NodeStatus.RUNNING, "Calculating path to " + describeTargetBlock() + "...");
-            return;
-        }
-        if (navigationState == NavigationSessionState.EXECUTING) {
-            setStatus(NodeStatus.RUNNING, "Navigating to " + describeTargetBlock() + "...");
-            return;
-        }
-
-        clearNavigationState();
-        if (navigationState == NavigationSessionState.REACHED && canMineAutoSearchTarget(client)) {
-            enterAutoSearchMining(client, "Reached " + describeTargetBlock() + ", starting to mine...");
-            return;
-        }
-        if (navigationState == NavigationSessionState.STUCK
-            || navigationState == NavigationSessionState.FAILED
-            || navigationState == NavigationSessionState.INVALIDATED
-            || !canMineAutoSearchTarget(client)) {
-            ignoreAutoSearchTarget(currentTargetPos);
-            currentTargetPos = null;
-            blockedTargetTicks = 0;
-            startAutoSearchExplore(client);
-            return;
-        }
     }
 
     private boolean acquireAutoSearchTarget(MinecraftClient client) {
@@ -1236,10 +1267,8 @@ public class AutoMineNode extends AbstractPipelineNode {
         }
 
         currentTargetPos = nextTarget.toImmutable();
-        autoSearchIdleTicks = 0;
         blockedTargetTicks = 0;
         currentExploreWaypoint = null;
-        currentExploreWaypointTicks = 0;
         return true;
     }
 
@@ -1271,39 +1300,48 @@ public class AutoMineNode extends AbstractPipelineNode {
 
     private void startAutoSearchExplore(MinecraftClient client) {
         currentTargetPos = null;
+        BaritoneAPI.getProvider().getPrimaryBaritone().getMineProcess().cancel();
         BlockInteractionHelper.resetBlockBreaking(client);
         internalState = State.EXPLORING;
         internalStateTicks = 0;
-        autoSearchIdleTicks = 0;
         blockedTargetTicks = 0;
         clearNavigationState();
         issueNextAutoSearchExploreWaypoint(client);
     }
 
-    private void startTravelingToAutoSearchTarget() {
-        if (currentTargetPos == null) {
+    private void startBaritoneAutoSearchMining(MinecraftClient client, Block targetBlock, String statusMessage) {
+        if (targetBlock == null) {
+            stopWithStatus(client, NodeStatus.FAILURE, "Unknown target block: " + targetBlockId, "Invalid target block");
             return;
         }
 
-        BlockInteractionHelper.resetBlockBreaking(MinecraftClient.getInstance());
+        configureAutoSearchBaritoneSettings();
+        BlockInteractionHelper.resetBlockBreaking(client);
         clearNavigationState();
-        internalState = State.TRAVELING;
+        internalState = State.MINING;
         internalStateTicks = 0;
-        startNavigation(
-            NavigationRequest.builder(this, new GoalNear(currentTargetPos, AUTO_SEARCH_TARGET_APPROACH_RADIUS), "Auto-search target")
-                .completionChecker(mc -> mc != null
-                    && mc.player != null
-                    && canMineAutoSearchTarget(mc))
-                .invalidationChecker(mc -> !isAutoSearchTargetValid(mc))
-                .distanceSqProvider(mc -> mc.player.getPos().squaredDistanceTo(Vec3d.ofCenter(currentTargetPos)))
-                .settleTicks(NAVIGATION_SETTLE_TICKS)
-                .build()
-        );
-        setStatus(
-            NodeStatus.RUNNING,
-            "Calculating path to " + describeTargetBlock() + " at "
-                + currentTargetPos.getX() + ", " + currentTargetPos.getY() + ", " + currentTargetPos.getZ()
-        );
+        blockedTargetTicks = 0;
+        currentExploreWaypoint = null;
+        if (miningStartedTick == -1) {
+            miningStartedTick = elapsedTicks;
+        }
+
+        var baritone = BaritoneAPI.getProvider().getPrimaryBaritone();
+        baritone.getCustomGoalProcess().onLostControl();
+        baritone.getMineProcess().cancel();
+        baritone.getMineProcess().mine(targetBlock);
+        setStatus(NodeStatus.RUNNING, statusMessage);
+    }
+
+    private boolean isBaritoneAutoSearchMiningActive() {
+        return BaritoneAPI.getProvider().getPrimaryBaritone().getMineProcess().isActive();
+    }
+
+    private void configureAutoSearchBaritoneSettings() {
+        var settings = BaritoneAPI.getSettings();
+        settings.autoTool.value = autoTool;
+        settings.exploreForBlocks.value = false;
+        settings.legitMine.value = false;
     }
 
     private boolean isAutoSearchTargetValid(MinecraftClient client) {
@@ -1315,27 +1353,6 @@ public class AutoMineNode extends AbstractPipelineNode {
         return targetBlock != null && client.world.getBlockState(currentTargetPos).isOf(targetBlock);
     }
 
-    private boolean canMineAutoSearchTarget(MinecraftClient client) {
-        return client != null
-            && client.player != null
-            && currentTargetPos != null
-            && client.player.squaredDistanceTo(Vec3d.ofCenter(currentTargetPos)) <= AUTO_SEARCH_MINING_DISTANCE_SQ
-            && BlockInteractionHelper.canBreakVisibleBlock(client, currentTargetPos);
-    }
-
-    private void enterAutoSearchMining(MinecraftClient client, String statusMessage) {
-        clearNavigationState();
-        internalState = State.MINING;
-        internalStateTicks = 0;
-        blockedTargetTicks = 0;
-        currentExploreWaypoint = null;
-        currentExploreWaypointTicks = 0;
-        if (miningStartedTick == -1) {
-            miningStartedTick = elapsedTicks;
-        }
-        setStatus(NodeStatus.RUNNING, statusMessage);
-    }
-
     private void issueNextAutoSearchExploreWaypoint(MinecraftClient client) {
         if (client == null || client.player == null) {
             return;
@@ -1345,7 +1362,6 @@ public class AutoMineNode extends AbstractPipelineNode {
         int waypointX = autoSearchOriginX + autoSearchExploreGridX * AUTO_SEARCH_EXPLORE_STEP_BLOCKS;
         int waypointZ = autoSearchOriginZ + autoSearchExploreGridZ * AUTO_SEARCH_EXPLORE_STEP_BLOCKS;
         currentExploreWaypoint = new BlockPos(waypointX, client.player.getBlockY(), waypointZ);
-        currentExploreWaypointTicks = 0;
 
         clearNavigationState();
         startNavigation(
@@ -1362,9 +1378,10 @@ public class AutoMineNode extends AbstractPipelineNode {
 
         setStatus(
             NodeStatus.RUNNING,
-            "Calculating path to scan near "
+            "Searching farther for "
+                + describeTargetBlock() + " near "
                 + currentExploreWaypoint.getX() + ", " + currentExploreWaypoint.getZ()
-                + " for " + describeTargetBlock() + "..."
+                + "..."
         );
     }
 
@@ -1511,6 +1528,41 @@ public class AutoMineNode extends AbstractPipelineNode {
         return fallback;
     }
 
+    private void startSpecificBlockNavigation() {
+        BlockPos targetPos = new BlockPos(MathHelper.floor(targetX), MathHelper.floor(targetY), MathHelper.floor(targetZ));
+        internalState = State.TRAVELING;
+        internalStateTicks = 0;
+        startNavigation(
+            NavigationRequest.builder(this, new GoalNear(targetPos, 3), "Mining target")
+                .completionChecker(mc -> mc != null && isSpecificBlockReadyToMine(mc, targetPos))
+                .distanceSqProvider(mc -> mc.player.getPos().squaredDistanceTo(Vec3d.ofCenter(targetPos)))
+                .settleTicks(NAVIGATION_SETTLE_TICKS)
+                .build()
+        );
+        setStatus(NodeStatus.RUNNING, "Calculating path to mining target...");
+    }
+
+    private void pauseForInputLock(MinecraftClient client) {
+        NavigationHandle activeHandle = BotManagerMod.getNavigationController().getActiveHandle();
+        boolean safeToReleaseDirectBaritone = activeHandle == null || activeHandle.owner() == this;
+        clearNavigationState();
+        BotManagerMod.getNavigationController().cancelOwner(this);
+        if (!safeToReleaseDirectBaritone) {
+            return;
+        }
+
+        var baritone = BaritoneAPI.getProvider().getPrimaryBaritone();
+        baritone.getMineProcess().cancel();
+        baritone.getExploreProcess().onLostControl();
+        baritone.getCustomGoalProcess().onLostControl();
+        baritone.getPathingBehavior().cancelEverything();
+        if (client != null && client.options != null) {
+            client.options.attackKey.setPressed(false);
+        }
+        BlockInteractionHelper.resetBlockBreaking(client);
+        baritone.getInputOverrideHandler().clearAllKeys();
+    }
+
     private boolean readBoolean(Map<String, Object> data, String key, boolean fallback) {
         Object value = data.get(key);
         if (value instanceof Boolean boolValue) {
@@ -1606,3 +1658,4 @@ public class AutoMineNode extends AbstractPipelineNode {
         }
     }
 }
+

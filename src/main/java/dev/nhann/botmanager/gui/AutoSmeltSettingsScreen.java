@@ -50,7 +50,7 @@ public class AutoSmeltSettingsScreen extends Screen {
     }
 
     public AutoSmeltSettingsScreen(Screen parent, AutoSmeltNode node) {
-        super(Text.literal("Auto Smelt Configuration"));
+        super(Text.literal("Auto Smelt Settings"));
         this.parent = parent;
         this.node = node;
     }
@@ -86,10 +86,10 @@ public class AutoSmeltSettingsScreen extends Screen {
 
         GuiRenderer.drawPanel(context, panel.x(), panel.y(), panel.width(), panel.height());
         GuiRenderer.drawOutline(context, panel.x(), panel.y(), panel.width(), panel.height(), GuiColors.ACCENT);
-        context.drawCenteredTextWithShadow(textRenderer, "Auto Smelt Setup", panel.x() + panel.width() / 2, panel.y() + 10, GuiColors.ACCENT);
+        context.drawCenteredTextWithShadow(textRenderer, "Auto Smelt Settings", panel.x() + panel.width() / 2, panel.y() + 10, GuiColors.ACCENT);
         drawWrappedText(
             context,
-            "Pick smelt targets on the left and tune goal, station, and fuel behavior on the right.",
+            "Choose smelt targets on the left, then adjust the selected target and station options here.",
             panel.x() + 16,
             panel.y() + 26,
             panel.width() - 32,
@@ -100,14 +100,14 @@ public class AutoSmeltSettingsScreen extends Screen {
         renderTargetCard(context, targetCard, mouseX, mouseY);
         renderBehaviorCard(context, behaviorCard, mouseX, mouseY);
         renderAdvancedCard(context, advancedCard, mouseX, mouseY);
-        context.drawText(textRenderer, "Esc: Save & Close", panel.x() + 16, panel.bottom() - 14, GuiColors.TEXT_MUTED, false);
+        context.drawText(textRenderer, "Esc to save and close", panel.x() + 16, panel.bottom() - 14, GuiColors.TEXT_MUTED, false);
     }
 
     private void renderGridCard(DrawContext context, Rect rect, int mouseX, int mouseY) {
         drawCard(context, rect, "Targets");
         drawWrappedText(
             context,
-            "Click a target to edit. Use + to add more.",
+            "Click a target to edit it. Use + to add another target.",
             rect.x() + 10,
             rect.y() + 28,
             rect.width() - 24,
@@ -160,9 +160,9 @@ public class AutoSmeltSettingsScreen extends Screen {
                         textRenderer,
                         List.of(
                             Text.literal(describeItem(target.getItemId())),
-                            Text.literal("Mode: " + getTargetMode(target).getLabel()),
-                            Text.literal(getTargetMode(target) == SmeltGoalMode.EXACT_AMOUNT ? "Amount: " + Math.max(1, target.getAmount()) : "Smelt until no matching input remains"),
-                            Text.literal("Click to edit")
+                            Text.literal("Goal: " + getTargetMode(target).getLabel()),
+                            Text.literal(getTargetMode(target) == SmeltGoalMode.EXACT_AMOUNT ? "Amount: " + Math.max(1, target.getAmount()) : "Use all matching input items"),
+                            Text.literal("Click to edit this target")
                         ),
                         mouseX,
                         mouseY
@@ -171,7 +171,7 @@ public class AutoSmeltSettingsScreen extends Screen {
             } else {
                 context.drawCenteredTextWithShadow(textRenderer, "+", slotX + GRID_CELL_SIZE / 2, textRenderY, hovered ? GuiColors.ACCENT : GuiColors.TEXT_MUTED);
                 if (hovered) {
-                    context.drawTooltip(textRenderer, List.of(Text.literal("Add smelt target")), mouseX, mouseY);
+                    context.drawTooltip(textRenderer, List.of(Text.literal("Add a new smelt target")), mouseX, mouseY);
                 }
             }
         }
@@ -187,11 +187,11 @@ public class AutoSmeltSettingsScreen extends Screen {
     }
 
     private void renderTargetCard(DrawContext context, Rect rect, int mouseX, int mouseY) {
-        drawCard(context, rect, "Target");
+        drawCard(context, rect, "Selected Target");
         SmeltTarget target = getSelectedTarget();
         if (target == null) {
             context.drawCenteredTextWithShadow(textRenderer, "Select a target to edit", rect.x() + rect.width() / 2, rect.y() + 48, GuiColors.TEXT_MUTED);
-            context.drawCenteredTextWithShadow(textRenderer, "This panel controls the active smelt target.", rect.x() + rect.width() / 2, rect.y() + 64, 0x88999999);
+            context.drawCenteredTextWithShadow(textRenderer, "Target settings will appear here.", rect.x() + rect.width() / 2, rect.y() + 64, 0x88999999);
             return;
         }
 
@@ -225,7 +225,7 @@ public class AutoSmeltSettingsScreen extends Screen {
         } else {
             drawWrappedText(
                 context,
-                "This target keeps smelting until the matching input disappears from your inventory.",
+                "This target keeps smelting until the matching input is gone from your inventory.",
                 rect.x() + 10,
                 rect.y() + 82,
                 rect.width() - 20,
@@ -235,11 +235,11 @@ public class AutoSmeltSettingsScreen extends Screen {
     }
 
     private void renderBehaviorCard(DrawContext context, Rect rect, int mouseX, int mouseY) {
-        drawCard(context, rect, "Behavior");
-        renderInlineRow(context, new Rect(rect.x() + 10, rect.y() + 30, rect.width() - 20, 20), "Station mode", node.getStationMode().getLabel(), mouseX, mouseY, false);
-        renderInlineRow(context, new Rect(rect.x() + 10, rect.y() + 54, rect.width() - 20, 20), "Fuel mode", node.getFuelMode().getLabel(), mouseX, mouseY, false);
-        renderInlineRow(context, new Rect(rect.x() + 10, rect.y() + 78, rect.width() - 20, 20), "Edit fuel", fuelSummary(), mouseX, mouseY, false);
-        renderInlineRow(context, new Rect(rect.x() + 10, rect.y() + 102, rect.width() - 20, 20), "Stop on missing", node.isStopOnMissing() ? "ON" : "OFF", mouseX, mouseY, node.isStopOnMissing());
+        drawCard(context, rect, "General");
+        renderInlineRow(context, new Rect(rect.x() + 10, rect.y() + 30, rect.width() - 20, 20), "Station Mode", node.getStationMode().getLabel(), mouseX, mouseY, false);
+        renderInlineRow(context, new Rect(rect.x() + 10, rect.y() + 54, rect.width() - 20, 20), "Fuel Mode", node.getFuelMode().getLabel(), mouseX, mouseY, false);
+        renderInlineRow(context, new Rect(rect.x() + 10, rect.y() + 78, rect.width() - 20, 20), "Fuel Selection", fuelSummary(), mouseX, mouseY, false);
+        renderInlineRow(context, new Rect(rect.x() + 10, rect.y() + 102, rect.width() - 20, 20), "Stop If Missing Items", UiText.toggle(node.isStopOnMissing()), mouseX, mouseY, node.isStopOnMissing());
     }
 
     private void renderAdvancedCard(DrawContext context, Rect rect, int mouseX, int mouseY) {
@@ -247,9 +247,16 @@ public class AutoSmeltSettingsScreen extends Screen {
         GuiRenderer.drawOutline(context, rect.x(), rect.y(), rect.width(), rect.height(), GuiColors.BORDER);
         Rect headerRect = getAdvancedHeaderRect(rect);
         boolean hovered = headerRect.contains(mouseX, mouseY);
-        context.drawText(textRenderer, advancedExpanded ? "Advanced -" : "Advanced +", headerRect.x() + 10, headerRect.y() + 7, hovered ? GuiColors.TEXT : GuiColors.TEXT_MUTED, false);
+        context.drawText(
+            textRenderer,
+            advancedExpanded ? "Hide Advanced Settings" : "Show Advanced Settings",
+            headerRect.x() + 10,
+            headerRect.y() + 7,
+            hovered ? GuiColors.TEXT : GuiColors.TEXT_MUTED,
+            false
+        );
         if (advancedExpanded) {
-            renderInlineRow(context, new Rect(rect.x() + 10, rect.y() + ADVANCED_HEADER_HEIGHT + 8, rect.width() - 20, 22), "Recycle workstation", node.isRecycleWorkstation() ? "ON" : "OFF", mouseX, mouseY, node.isRecycleWorkstation());
+            renderInlineRow(context, new Rect(rect.x() + 10, rect.y() + ADVANCED_HEADER_HEIGHT + 8, rect.width() - 20, 22), "Reclaim Workstation", UiText.toggle(node.isRecycleWorkstation()), mouseX, mouseY, node.isRecycleWorkstation());
         }
     }
 
@@ -605,7 +612,7 @@ public class AutoSmeltSettingsScreen extends Screen {
     }
 
     private String targetBadgeLabel(SmeltTarget target) {
-        return getTargetMode(target) == SmeltGoalMode.ALL_MATCHING_INPUT ? "ALL" : Integer.toString(Math.max(1, target.getAmount()));
+        return getTargetMode(target) == SmeltGoalMode.ALL_MATCHING_INPUT ? "All" : Integer.toString(Math.max(1, target.getAmount()));
     }
 
     private String formatAmountBuffer() {
@@ -619,10 +626,10 @@ public class AutoSmeltSettingsScreen extends Screen {
     private String fuelSummary() {
         return switch (node.getFuelMode()) {
             case AUTO -> "Auto";
-            case PREFERRED -> node.getPreferredFuelItems().isEmpty() ? "Pick list" : "Selected: " + node.getPreferredFuelItems().size();
+            case PREFERRED -> node.getPreferredFuelItems().isEmpty() ? "Choose Fuels" : "Selected: " + node.getPreferredFuelItems().size();
             case EXACT -> {
                 String exactFuel = node.getExactFuelItemId();
-                yield exactFuel == null || exactFuel.isBlank() ? "Not set" : describeItem(exactFuel);
+                yield exactFuel == null || exactFuel.isBlank() ? "Not Set" : describeItem(exactFuel);
             }
         };
     }

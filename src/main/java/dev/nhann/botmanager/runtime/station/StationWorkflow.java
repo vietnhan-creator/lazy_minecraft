@@ -233,6 +233,7 @@ public final class StationWorkflow {
                 cleanupTargetPos,
                 cleanupStandPos,
                 "Returning to reclaim " + context.stationLabel() + "...",
+                mc -> BlockInteractionHelper.canBreakVisibleBlock(mc, cleanupTargetPos),
                 cleanupInvalidationChecker(context, cleanupTargetPos)
             );
             if (navigationResult.progress() == EnsureProgress.FAILED) {
@@ -261,6 +262,7 @@ public final class StationWorkflow {
                 cleanupTargetPos,
                 cleanupStandPos,
                 "Returning to reclaim " + context.stationLabel() + "...",
+                mc -> BlockInteractionHelper.canBreakVisibleBlock(mc, cleanupTargetPos),
                 cleanupInvalidationChecker(context, cleanupTargetPos)
             );
             if (navigationResult.progress() == EnsureProgress.FAILED) {
@@ -278,6 +280,7 @@ public final class StationWorkflow {
                 context.owner(),
                 cleanupTargetPos,
                 "Repositioning to reclaim " + context.stationLabel() + "...",
+                mc -> BlockInteractionHelper.canBreakVisibleBlock(mc, cleanupTargetPos),
                 cleanupInvalidationChecker(context, cleanupTargetPos)
             );
             if (repositionResult != null) {
@@ -318,6 +321,7 @@ public final class StationWorkflow {
                 stationPos,
                 stationStandPos,
                 "Moving to " + context.stationLabel() + "...",
+                mc -> BlockInteractionHelper.canInteractVisibleBlock(mc, stationPos, INTERACTION_SAFETY_MARGIN),
                 existingStationInvalidationChecker(context, stationPos)
             );
             if (navigationResult.progress() == EnsureProgress.FAILED) {
@@ -340,6 +344,7 @@ public final class StationWorkflow {
                 stationPos,
                 stationStandPos,
                 "Moving to " + context.stationLabel() + "...",
+                mc -> BlockInteractionHelper.canInteractVisibleBlock(mc, stationPos, INTERACTION_SAFETY_MARGIN),
                 existingStationInvalidationChecker(context, stationPos)
             );
             if (navigationResult.progress() == EnsureProgress.FAILED) {
@@ -372,6 +377,7 @@ public final class StationWorkflow {
                     context.owner(),
                     stationPos,
                     "Repositioning for " + context.stationLabel() + "...",
+                    mc -> BlockInteractionHelper.canInteractVisibleBlock(mc, stationPos, INTERACTION_SAFETY_MARGIN),
                     existingStationInvalidationChecker(context, stationPos)
                 );
                 if (repositionResult != null) {
@@ -420,6 +426,7 @@ public final class StationWorkflow {
                 placementPos,
                 placementStandPos,
                 "Moving to a clear spot for " + context.stationLabel() + "...",
+                mc -> BlockInteractionHelper.canPlaceBlock(mc, placementPos, INTERACTION_SAFETY_MARGIN),
                 placementInvalidationChecker(placementPos)
             );
             if (navigationResult.progress() == EnsureProgress.FAILED) {
@@ -435,13 +442,14 @@ public final class StationWorkflow {
             }
         }
 
-        if (!isWithinInteractRange(client, placementPos)) {
+        if (!BlockInteractionHelper.canPlaceBlock(client, placementPos, INTERACTION_SAFETY_MARGIN)) {
             EnsureResult navigationResult = ensureNavigation(
                 client,
                 context.owner(),
                 placementPos,
                 placementStandPos,
                 "Moving to a clear spot for " + context.stationLabel() + "...",
+                mc -> BlockInteractionHelper.canPlaceBlock(mc, placementPos, INTERACTION_SAFETY_MARGIN),
                 placementInvalidationChecker(placementPos)
             );
             if (navigationResult.progress() == EnsureProgress.FAILED) {
@@ -454,14 +462,34 @@ public final class StationWorkflow {
 
         phase = Phase.WAITING_FOR_PLACEMENT_ACK;
         if (phaseTicks == 1 || phaseTicks % DEFAULT_PLACE_RETRY_TICKS == 0) {
-            BlockPos supportPos = placementPos.down();
-            Vec3d hitPos = Vec3d.of(supportPos).add(0.5D, 1.0D, 0.5D);
-            BlockHitResult hit = new BlockHitResult(hitPos, Direction.UP, supportPos, false);
-            var result = client.interactionManager.interactBlock(client.player, Hand.MAIN_HAND, hit);
-            if (result.isAccepted()) {
-                client.player.swingHand(Hand.MAIN_HAND);
+            BlockHitResult hit = BlockInteractionHelper.findPlacementHitAfterFacing(client, placementPos);
+            if (hit != null && InteractionRangeResolver.isWithinBlockInteractionRange(client, hit.getPos(), INTERACTION_SAFETY_MARGIN)) {
+                var result = client.interactionManager.interactBlock(client.player, Hand.MAIN_HAND, hit);
+                if (result.isAccepted()) {
+                    client.player.swingHand(Hand.MAIN_HAND);
+                }
+                placementAttempts++;
+            } else {
+                EnsureResult repositionResult = repositionForInteraction(
+                    client,
+                    context.owner(),
+                    placementPos,
+                    "Repositioning to place " + context.stationLabel() + "...",
+                    mc -> BlockInteractionHelper.canPlaceBlock(mc, placementPos, INTERACTION_SAFETY_MARGIN),
+                    placementInvalidationChecker(placementPos)
+                );
+                if (repositionResult != null) {
+                    if (repositionResult.progress() == EnsureProgress.FAILED) {
+                        clearPlacementTarget();
+                        return repositionResult;
+                    }
+                    if (navigationHandle != null) {
+                        phase = Phase.NAVIGATING_TO_PLACEMENT;
+                    }
+                    return repositionResult;
+                }
+                return new EnsureResult(EnsureProgress.PENDING, "Adjusting placement for " + context.stationLabel() + "...");
             }
-            placementAttempts++;
         }
 
         int placementSafetyTicks = getPlacementSafetyTicks(client);
@@ -491,6 +519,7 @@ public final class StationWorkflow {
         BlockPos targetPos,
         BlockPos standPos,
         String statusDetail,
+        NavigationCondition completionChecker,
         NavigationCondition invalidationChecker
     ) {
         if (targetPos == null || standPos == null) {
@@ -500,14 +529,17 @@ public final class StationWorkflow {
         }
 
         if (navigationHandle == null || navigationHandle.state() == NavigationSessionState.CANCELLED) {
+            NavigationCondition resolvedCompletionChecker = completionChecker != null
+                ? completionChecker
+                : mc -> mc != null
+                    && mc.player != null
+                    && mc.player.squaredDistanceTo(Vec3d.ofCenter(standPos)) <= 2.25D;
             NavigationRequest request = NavigationRequest.builder(
                     owner,
                     new GoalNear(standPos, 1),
                     statusDetail
                 )
-                .completionChecker(mc -> mc != null
-                    && mc.player != null
-                    && mc.player.squaredDistanceTo(Vec3d.ofCenter(standPos)) <= 2.25D)
+                .completionChecker(resolvedCompletionChecker)
                 .invalidationChecker(invalidationChecker)
                 .distanceSqProvider(mc -> mc.player.getPos().squaredDistanceTo(Vec3d.ofCenter(standPos)))
                 .build();
@@ -804,6 +836,7 @@ public final class StationWorkflow {
         Object owner,
         BlockPos targetPos,
         String statusDetail,
+        NavigationCondition completionChecker,
         NavigationCondition invalidationChecker
     ) {
         BlockPos currentStandPos = currentPlayerStandPos(client);
@@ -821,7 +854,7 @@ public final class StationWorkflow {
             return null;
         }
         phaseTicks = 0;
-        return ensureNavigation(client, owner, targetPos, alternateStandPos, statusDetail, invalidationChecker);
+        return ensureNavigation(client, owner, targetPos, alternateStandPos, statusDetail, completionChecker, invalidationChecker);
     }
 
     private void clearBlockedApproachReference(BlockPos targetPos) {

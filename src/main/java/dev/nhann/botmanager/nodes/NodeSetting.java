@@ -51,7 +51,7 @@ public record NodeSetting(
                 return optionLabel(option);
             }
         }
-        return currentValue.isBlank() ? "Not set" : currentValue;
+        return currentValue.isBlank() ? "Not Set" : currentValue;
     }
 
     public String nextOptionValue(Object value) {

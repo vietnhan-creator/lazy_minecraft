@@ -114,7 +114,7 @@ public final class SmeltingUtils {
     public enum StationMode {
         AUTO("Auto"),
         FURNACE("Furnace"),
-        BLAST_FURNACE("Blast"),
+        BLAST_FURNACE("Blast Furnace"),
         SMOKER("Smoker");
 
         private final String label;
@@ -150,8 +150,8 @@ public final class SmeltingUtils {
 
     public enum FuelMode {
         AUTO("Auto"),
-        PREFERRED("Preferred"),
-        EXACT("Exact");
+        PREFERRED("Preferred List"),
+        EXACT("Exact Item");
 
         private final String label;
 
@@ -527,6 +527,7 @@ public final class SmeltingUtils {
         return catalog;
     }
 
+    @SuppressWarnings("deprecation")
     private static void populateRecipeType(
         Iterable<?> recipes,
         StationType stationType,

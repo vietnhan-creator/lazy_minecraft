@@ -27,12 +27,8 @@ import net.minecraft.screen.SmokerScreenHandler;
 import net.minecraft.screen.slot.Slot;
 import net.minecraft.screen.slot.SlotActionType;
 import net.minecraft.text.Text;
-import net.minecraft.util.Hand;
 import net.minecraft.util.Identifier;
-import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Direction;
-import net.minecraft.util.math.Vec3d;
 
 @BotNode(
     type = "autosmelt",
@@ -142,7 +138,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
     private int currentTargetIndex = 0;
     private int processedInputCount = 0;
     private int collectedOutputCount = 0;
-    private int stateTicks = 0;
     private int idleTicks = 0;
 
     private List<SmeltingUtils.SmeltingRecipeCandidate> currentCandidates = List.of();
@@ -152,7 +147,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
 
     private BlockPos stationPos = null;
     private boolean placedStationByUs = false;
-    private BlockPos placedStationPos = null;
     private SmeltingUtils.StationType placedStationType = null;
 
     private AutoCraftNode furnaceCrafter = null;
@@ -299,8 +293,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             return;
         }
 
-        stateTicks++;
-
         if (internalState == State.CRAFTING_PREREQUISITE_FURNACE) {
             tickCraftingPrerequisiteFurnace(client);
             return;
@@ -309,6 +301,7 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         InputLockManager lockManager = BotManagerMod.getInputLockManager();
         if (!lockManager.tryAcquire(this, InputLockManager.Priority.NORMAL)) {
             setStatus(NodeStatus.RUNNING, "Paused: Awaiting Input Lock...");
+            pauseForInputLock();
             return;
         }
         lockManager.refresh(this);
@@ -330,7 +323,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         if (currentTargetIndex >= targets.size()) {
             if (recycleWorkstation) {
                 internalState = State.CLEANUP;
-                stateTicks = 0;
                 setStatus(NodeStatus.RUNNING, "Cleaning up placed workstation...");
             } else {
                 stopWithStatus(client, NodeStatus.SUCCESS, "All targets processed", "Smelting complete");
@@ -374,7 +366,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
     private void tickSearchingStation(MinecraftClient client) {
         if (currentCandidate == null) {
             internalState = State.PREPARING_TARGET;
-            stateTicks = 0;
             return;
         }
 
@@ -382,7 +373,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         syncStationWorkflowState();
         if (result.progress() == StationWorkflow.EnsureProgress.READY) {
             internalState = State.LOADING_INPUT;
-            stateTicks = 0;
             idleTicks = 0;
             setStatus(NodeStatus.RUNNING, currentCandidate.stationType().getLabel() + " ready");
             return;
@@ -410,22 +400,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         setStatus(NodeStatus.RUNNING, result.statusDetail());
     }
 
-    private void tickTraveling(MinecraftClient client) {
-        tickSearchingStation(client);
-    }
-
-    private void tickPlacingStation(MinecraftClient client) {
-        tickSearchingStation(client);
-    }
-
-    private void tickTravelingToPlacement(MinecraftClient client) {
-        tickSearchingStation(client);
-    }
-
-    private void tickOpeningStation(MinecraftClient client) {
-        tickSearchingStation(client);
-    }
-
     private void tickLoadingInput(MinecraftClient client) {
         if (!ensureSmeltingStationReady(client)) {
             return;
@@ -433,20 +407,17 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         AbstractFurnaceScreenHandler handler = getActiveStationHandler(client);
         if (handler == null || currentCandidate == null) {
             internalState = State.OPENING_STATION;
-            stateTicks = 0;
             return;
         }
 
         if (!matchesStationBlock(client, stationPos, currentCandidate.stationType())) {
             internalState = State.SEARCHING_STATION;
-            stateTicks = 0;
             return;
         }
 
         Slot outputSlot = handler.getOutputSlot();
         if (!outputSlot.getStack().isEmpty()) {
             internalState = State.TAKING_OUTPUT;
-            stateTicks = 0;
             return;
         }
 
@@ -465,7 +436,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
 
         if (!inputStack.isEmpty()) {
             internalState = State.LOADING_FUEL;
-            stateTicks = 0;
             return;
         }
 
@@ -499,21 +469,18 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         AbstractFurnaceScreenHandler handler = getActiveStationHandler(client);
         if (handler == null || currentCandidate == null) {
             internalState = State.OPENING_STATION;
-            stateTicks = 0;
             return;
         }
 
         Slot outputSlot = handler.getOutputSlot();
         if (!outputSlot.getStack().isEmpty()) {
             internalState = State.TAKING_OUTPUT;
-            stateTicks = 0;
             return;
         }
 
         Slot fuelSlot = handler.slots.get(1);
         if (handler.isBurning() || !fuelSlot.getStack().isEmpty()) {
             internalState = State.WAITING_COOK;
-            stateTicks = 0;
             idleTicks = 0;
             return;
         }
@@ -541,14 +508,12 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         AbstractFurnaceScreenHandler handler = getActiveStationHandler(client);
         if (handler == null || currentCandidate == null) {
             internalState = State.OPENING_STATION;
-            stateTicks = 0;
             idleTicks = 0;
             return;
         }
 
         if (!matchesStationBlock(client, stationPos, currentCandidate.stationType())) {
             internalState = State.SEARCHING_STATION;
-            stateTicks = 0;
             idleTicks = 0;
             return;
         }
@@ -556,7 +521,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         Slot outputSlot = handler.getOutputSlot();
         if (!outputSlot.getStack().isEmpty()) {
             internalState = State.TAKING_OUTPUT;
-            stateTicks = 0;
             idleTicks = 0;
             return;
         }
@@ -575,14 +539,12 @@ public class AutoSmeltNode extends AbstractPipelineNode {
                 return;
             }
             internalState = State.LOADING_INPUT;
-            stateTicks = 0;
             idleTicks = 0;
             return;
         }
 
         if (!handler.isBurning() && fuelSlot.getStack().isEmpty()) {
             internalState = State.LOADING_FUEL;
-            stateTicks = 0;
             idleTicks = 0;
             return;
         }
@@ -615,7 +577,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         AbstractFurnaceScreenHandler handler = getActiveStationHandler(client);
         if (handler == null || currentCandidate == null) {
             internalState = State.OPENING_STATION;
-            stateTicks = 0;
             return;
         }
 
@@ -623,7 +584,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         ItemStack outputStack = outputSlot.getStack();
         if (outputStack.isEmpty()) {
             internalState = State.WAITING_COOK;
-            stateTicks = 0;
             idleTicks = 0;
             return;
         }
@@ -660,7 +620,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         }
 
         internalState = State.WAITING_COOK;
-        stateTicks = 0;
         setStatus(NodeStatus.RUNNING, "Collected " + currentCandidate.outputDisplayName() + "...");
     }
 
@@ -694,7 +653,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         furnaceCrafter = crafter;
         BotManagerMod.getInputLockManager().release(this);
         internalState = State.CRAFTING_PREREQUISITE_FURNACE;
-        stateTicks = 0;
         setStatus(NodeStatus.RUNNING, "Crafting prerequisite Furnace...");
         return true;
     }
@@ -702,7 +660,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
     private void tickCraftingPrerequisiteFurnace(MinecraftClient client) {
         if (furnaceCrafter == null) {
             internalState = State.SEARCHING_STATION;
-            stateTicks = 0;
             return;
         }
 
@@ -715,7 +672,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         NodeStatus result = furnaceCrafter.getStatus();
         furnaceCrafter.onStop(client);
         furnaceCrafter = null;
-        stateTicks = 0;
 
         if (result == NodeStatus.SUCCESS) {
             internalState = State.SEARCHING_STATION;
@@ -748,7 +704,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             syncStationWorkflowState();
             idleTicks = 0;
             internalState = State.SEARCHING_STATION;
-            stateTicks = 0;
             setStatus(NodeStatus.RUNNING, "Preparing " + candidate.stationType().getLabel() + " for " + candidate.outputDisplayName());
             return true;
         }
@@ -1051,7 +1006,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
     private void syncStationWorkflowState() {
         stationPos = stationWorkflow.getStationPos();
         placedStationByUs = stationWorkflow.placedByUs();
-        placedStationPos = placedStationByUs ? stationPos : null;
         if (placedStationByUs) {
             placedStationType = getWorkflowStationType();
         }
@@ -1072,7 +1026,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             return false;
         }
         internalState = State.SEARCHING_STATION;
-        stateTicks = 0;
         setStatus(NodeStatus.RUNNING, result.statusDetail());
         return false;
     }
@@ -1289,7 +1242,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         syncStationWorkflowState();
         idleTicks = 0;
         internalState = State.PREPARING_TARGET;
-        stateTicks = 0;
         setStatus(NodeStatus.RUNNING, statusDetail);
     }
 
@@ -1301,7 +1253,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
 
     private void clearPlacedStationState() {
         placedStationByUs = false;
-        placedStationPos = null;
         placedStationType = null;
     }
 
@@ -1315,6 +1266,10 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             client.player.sendMessage(Text.literal(actionbarMsg), true);
         }
         internalState = status == NodeStatus.SUCCESS ? State.SUCCESS : State.FAILURE;
+    }
+
+    private void pauseForInputLock() {
+        BotManagerMod.getNavigationController().cancelOwner(this);
     }
 
     private int estimateTimeoutTicks(MinecraftClient client) {
@@ -1371,7 +1326,6 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         currentTargetIndex = 0;
         processedInputCount = 0;
         collectedOutputCount = 0;
-        stateTicks = 0;
         idleTicks = 0;
         currentCandidates = List.of();
         currentCandidate = null;
@@ -1497,3 +1451,4 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         return parsed;
     }
 }
+

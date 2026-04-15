@@ -71,7 +71,6 @@ public final class BaritoneNavigator implements NavigationController {
             return;
         }
 
-        session.totalTicks++;
         session.stateTicks++;
 
         if (safeTest(session.request.invalidationChecker(), client)) {
@@ -230,7 +229,6 @@ public final class BaritoneNavigator implements NavigationController {
         private final NavigationRequest request;
         private final NavigationListener listener;
         private NavigationSessionState state = NavigationSessionState.CANCELLED;
-        private int totalTicks;
         private int stateTicks;
         private int stagnantTicks;
         private int doneConfirmationTicks;

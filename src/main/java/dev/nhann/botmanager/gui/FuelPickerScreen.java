@@ -34,7 +34,7 @@ public class FuelPickerScreen extends Screen {
     }
 
     public FuelPickerScreen(Screen parent, AutoSmeltNode node) {
-        super(Text.literal("Select Fuel"));
+        super(Text.literal("Fuel Selection"));
         this.parent = parent;
         this.node = node;
     }
@@ -101,19 +101,20 @@ public class FuelPickerScreen extends Screen {
 
         GuiRenderer.drawPanel(context, panelX, panelY, PANEL_WIDTH, PANEL_HEIGHT);
         GuiRenderer.drawOutline(context, panelX, panelY, PANEL_WIDTH, PANEL_HEIGHT, GuiColors.ACCENT);
-        context.drawCenteredTextWithShadow(textRenderer, "Fuel Picker", panelX + PANEL_WIDTH / 2, panelY + 8, GuiColors.ACCENT);
-        context.drawText(textRenderer, "Mode: " + node.getFuelMode().getLabel(), panelX + 12, panelY + 24, GuiColors.TEXT_MUTED, false);
+        context.drawCenteredTextWithShadow(textRenderer, "Fuel Selection", panelX + PANEL_WIDTH / 2, panelY + 8, GuiColors.ACCENT);
+        context.drawText(textRenderer, "Fuel Mode: " + node.getFuelMode().getLabel(), panelX + 12, panelY + 24, GuiColors.TEXT_MUTED, false);
 
         renderSelectedSection(context, panelX, panelY, mouseX, mouseY);
 
         int searchY = panelY + SEARCH_TOP;
         context.fill(panelX + 10, searchY, panelX + PANEL_WIDTH - 10, searchY + 16, GuiColors.BG_LIGHT);
         GuiRenderer.drawOutline(context, panelX + 10, searchY, PANEL_WIDTH - 20, 16, GuiColors.ACCENT);
-        String displaySearch = searchText;
-        if ((System.currentTimeMillis() / 500) % 2 == 0) {
+        String displaySearch = searchText.isBlank() ? "Search fuels..." : searchText;
+        int searchColor = searchText.isBlank() ? GuiColors.TEXT_MUTED : GuiColors.TEXT;
+        if (!searchText.isBlank() && (System.currentTimeMillis() / 500) % 2 == 0) {
             displaySearch += "|";
         }
-        context.drawText(textRenderer, displaySearch, panelX + 15, searchY + 4, GuiColors.TEXT, false);
+        context.drawText(textRenderer, displaySearch, panelX + 15, searchY + 4, searchColor, false);
 
         int gridX = panelX + 10;
         int gridY = panelY + GRID_TOP;
@@ -144,7 +145,7 @@ public class FuelPickerScreen extends Screen {
                     textRenderer,
                     List.of(
                         Text.literal(filteredEntries.get(i).displayName),
-                        Text.literal("Burn: " + filteredEntries.get(i).burnTime + " ticks"),
+                        Text.literal("Burn Time: " + filteredEntries.get(i).burnTime + " ticks"),
                         Text.literal(describeAutoFuelState(filteredEntries.get(i)))
                     ),
                     mouseX,
@@ -162,7 +163,7 @@ public class FuelPickerScreen extends Screen {
             context.fill(scrollbarX, handleY, scrollbarX + 2, handleY + handleHeight, GuiColors.ACCENT);
         }
 
-        context.drawText(textRenderer, "Click selected fuel to remove. Esc: Back", panelX + 10, panelY + PANEL_HEIGHT - 14, GuiColors.TEXT_MUTED, false);
+        context.drawText(textRenderer, "Click a selected fuel to remove it. Esc to go back.", panelX + 10, panelY + PANEL_HEIGHT - 14, GuiColors.TEXT_MUTED, false);
     }
 
     private void renderSelectedSection(DrawContext context, int panelX, int panelY, int mouseX, int mouseY) {
@@ -192,7 +193,7 @@ public class FuelPickerScreen extends Screen {
                         textRenderer,
                         List.of(
                             Text.literal(entry.displayName),
-                            Text.literal("Burn: " + entry.burnTime + " ticks"),
+                            Text.literal("Burn Time: " + entry.burnTime + " ticks"),
                             Text.literal("Click to remove")
                         ),
                         mouseX,
@@ -215,19 +216,21 @@ public class FuelPickerScreen extends Screen {
 
     private String selectedSectionTitle() {
         return switch (node.getFuelMode()) {
-            case EXACT -> "Exact Fuel";
-            case PREFERRED, AUTO -> "Preferred Fuel Order";
+            case EXACT -> "Selected Fuel";
+            case PREFERRED, AUTO -> "Fuel Priority";
         };
     }
 
     private String describeAutoFuelState(FuelEntry entry) {
         if (entry == null) {
-            return "AUTO blocked";
+            return "Not used in Auto mode";
         }
         if (entry.safeForAuto) {
-            return "AUTO preferred";
+            return "Recommended for Auto mode";
         }
-        return SmeltingUtils.isAutoFallbackFuel(entry.previewStack) ? "AUTO fallback" : "AUTO blocked";
+        return SmeltingUtils.isAutoFallbackFuel(entry.previewStack)
+            ? "Allowed as backup fuel"
+            : "Not used in Auto mode";
     }
 
     private List<FuelEntry> getSelectedEntries() {

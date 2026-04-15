@@ -1,9 +1,15 @@
 package dev.nhann.botmanager.nodes;
 
+import baritone.api.pathing.goals.GoalNear;
 import dev.nhann.botmanager.chest.ChestEntry;
 import dev.nhann.botmanager.chest.ChestRegistry;
 import dev.nhann.botmanager.chest.FilterProfile;
 import dev.nhann.botmanager.chest.FilterProfileRegistry;
+import dev.nhann.botmanager.orchestrator.InputLockManager;
+import dev.nhann.botmanager.runtime.navigation.NavigationHandle;
+import dev.nhann.botmanager.runtime.navigation.NavigationListener;
+import dev.nhann.botmanager.runtime.navigation.NavigationRequest;
+import dev.nhann.botmanager.runtime.navigation.NavigationSessionState;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -17,10 +23,11 @@ import net.minecraft.util.ActionResult;
 import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
 
 public abstract class AbstractChestTransferNode extends AbstractPipelineNode {
+    private static final double CHEST_INTERACTION_SAFETY_MARGIN = 0.25D;
+
     private enum Phase {
         IDLE,
         NAVIGATING,
@@ -34,7 +41,8 @@ public abstract class AbstractChestTransferNode extends AbstractPipelineNode {
     protected String filterProfileId = "";
 
     private Phase phase = Phase.IDLE;
-    private GotoNode gotoNode;
+    private NavigationHandle navigationHandle;
+    private NavigationSessionState latestNavigationState;
     private ChestEntry activeChest;
     private int phaseTicks;
     private int interactionAttempts;
@@ -76,8 +84,7 @@ public abstract class AbstractChestTransferNode extends AbstractPipelineNode {
             return;
         }
 
-        gotoNode = new GotoNode(activeChest.getPos(), 1);
-        gotoNode.onStart(client);
+        startChestNavigation();
         phase = Phase.NAVIGATING;
         setStatus(NodeStatus.RUNNING, actionLabel() + ": navigating");
     }
@@ -87,6 +94,14 @@ public abstract class AbstractChestTransferNode extends AbstractPipelineNode {
         if (getStatus() != NodeStatus.RUNNING || client.player == null || client.interactionManager == null) {
             return;
         }
+
+        InputLockManager lockManager = dev.nhann.botmanager.BotManagerMod.getInputLockManager();
+        if (!lockManager.tryAcquire(this, InputLockManager.Priority.NORMAL)) {
+            setStatus(NodeStatus.RUNNING, actionLabel() + ": awaiting input lock");
+            pauseForInputLock();
+            return;
+        }
+        lockManager.refresh(this);
 
         phaseTicks++;
         switch (phase) {
@@ -102,18 +117,18 @@ public abstract class AbstractChestTransferNode extends AbstractPipelineNode {
 
     @Override
     public void onStop(MinecraftClient client) {
-        if (gotoNode != null) {
-            gotoNode.onStop(client);
-        }
+        cancelNavigation();
         if (client.player != null && client.player.currentScreenHandler != client.player.playerScreenHandler) {
             client.player.closeHandledScreen();
         }
+        dev.nhann.botmanager.BotManagerMod.getInputLockManager().release(this);
     }
 
     @Override
     public void reset() {
         phase = Phase.IDLE;
-        gotoNode = null;
+        navigationHandle = null;
+        latestNavigationState = null;
         activeChest = null;
         phaseTicks = 0;
         interactionAttempts = 0;
@@ -181,15 +196,41 @@ public abstract class AbstractChestTransferNode extends AbstractPipelineNode {
             setStatus(NodeStatus.FAILURE, "Chest became blocked");
             return;
         }
-        gotoNode.onTick(client);
-        if (gotoNode.getStatus() == NodeStatus.SUCCESS) {
+        if (navigationHandle == null) {
+            startChestNavigation();
+        }
+
+        NavigationSessionState navigationState = currentNavigationState();
+        if (navigationState == NavigationSessionState.REACHED) {
+            cancelNavigation();
             phase = Phase.INTERACTING;
             phaseTicks = 0;
-            setStatus(NodeStatus.RUNNING, actionLabel() + ": opening chest");
-        } else if (gotoNode.getStatus() == NodeStatus.FAILURE) {
-            setStatus(NodeStatus.FAILURE, gotoNode.getStatusDetail());
-        } else {
-            setStatus(NodeStatus.RUNNING, actionLabel() + ": " + gotoNode.getStatusDetail());
+            interactionAttempts = 0;
+            setStatus(NodeStatus.RUNNING, actionLabel() + ": opening container");
+            return;
+        }
+        if (navigationState == NavigationSessionState.CALCULATING_PATH) {
+            setStatus(NodeStatus.RUNNING, actionLabel() + ": calculating path");
+            return;
+        }
+        if (navigationState == NavigationSessionState.EXECUTING) {
+            setStatus(NodeStatus.RUNNING, actionLabel() + ": moving to container");
+            return;
+        }
+        if (navigationState == NavigationSessionState.STUCK) {
+            setStatus(NodeStatus.FAILURE, "Could not reach container");
+            return;
+        }
+        if (navigationState == NavigationSessionState.FAILED) {
+            setStatus(NodeStatus.FAILURE, "Navigation failed before reaching container");
+            return;
+        }
+        if (navigationState == NavigationSessionState.INVALIDATED) {
+            setStatus(NodeStatus.FAILURE, "Container became unavailable");
+            return;
+        }
+        if (navigationState == NavigationSessionState.CANCELLED) {
+            setStatus(NodeStatus.FAILURE, "Navigation cancelled");
         }
     }
 
@@ -199,19 +240,44 @@ public abstract class AbstractChestTransferNode extends AbstractPipelineNode {
         }
 
         if (!canInteract(client, activeChest.getPos())) {
-            setStatus(NodeStatus.FAILURE, "Too far to open chest");
+            phase = Phase.NAVIGATING;
+            phaseTicks = 0;
+            startChestNavigation();
+            setStatus(NodeStatus.RUNNING, actionLabel() + ": repositioning for container");
             return;
         }
 
-        BlockHitResult hitResult = new BlockHitResult(Vec3d.ofCenter(activeChest.getPos()), Direction.UP, activeChest.getPos(), false);
+        BlockHitResult hitResult = BlockInteractionHelper.findVisibleHitAfterFacing(client, activeChest.getPos());
+        if (hitResult == null) {
+            phase = Phase.NAVIGATING;
+            phaseTicks = 0;
+            startChestNavigation();
+            setStatus(NodeStatus.RUNNING, actionLabel() + ": repositioning for container");
+            return;
+        }
+
         ActionResult result = client.interactionManager.interactBlock(client.player, Hand.MAIN_HAND, hitResult);
-        if (result != ActionResult.FAIL) {
+        interactionAttempts++;
+        if (result == ActionResult.FAIL) {
+            if (interactionAttempts >= 3) {
+                phase = Phase.NAVIGATING;
+                phaseTicks = 0;
+                interactionAttempts = 0;
+                startChestNavigation();
+                setStatus(NodeStatus.RUNNING, actionLabel() + ": repositioning for container");
+            } else {
+                phaseTicks = 0;
+                setStatus(NodeStatus.RUNNING, actionLabel() + ": retrying container open");
+            }
+            return;
+        }
+
+        if (result.isAccepted()) {
             client.player.swingHand(Hand.MAIN_HAND);
         }
 
         phase = Phase.WAITING_FOR_SCREEN;
         phaseTicks = 0;
-        interactionAttempts++;
         setStatus(NodeStatus.RUNNING, actionLabel() + ": waiting for container");
     }
 
@@ -230,7 +296,15 @@ public abstract class AbstractChestTransferNode extends AbstractPipelineNode {
         }
 
         if (phaseTicks >= 60) {
-            setStatus(NodeStatus.FAILURE, "Chest screen did not open");
+            if (!canInteract(client, activeChest.getPos())) {
+                phase = Phase.NAVIGATING;
+                phaseTicks = 0;
+                interactionAttempts = 0;
+                startChestNavigation();
+                setStatus(NodeStatus.RUNNING, actionLabel() + ": reacquiring container");
+                return;
+            }
+            setStatus(NodeStatus.FAILURE, "Container screen did not open");
         }
     }
 
@@ -330,7 +404,86 @@ public abstract class AbstractChestTransferNode extends AbstractPipelineNode {
     }
 
     private boolean canInteract(MinecraftClient client, BlockPos pos) {
-        return client.player.squaredDistanceTo(Vec3d.ofCenter(pos)) <= 25.0D;
+        return BlockInteractionHelper.canInteractVisibleBlock(client, pos, CHEST_INTERACTION_SAFETY_MARGIN);
+    }
+
+    private void startChestNavigation() {
+        if (activeChest == null) {
+            return;
+        }
+
+        cancelNavigation();
+        BlockPos chestPos = activeChest.getPos();
+        navigationHandle = dev.nhann.botmanager.BotManagerMod.getNavigationController().start(
+            NavigationRequest.builder(this, new GoalNear(chestPos, 1), "Container transfer")
+                .completionChecker(mc -> canInteract(mc, chestPos))
+                .invalidationChecker(mc -> activeChest == null
+                    || activeChest.isBlocked()
+                    || !ChestRegistry.isEntryAvailableInCurrentWorld(activeChest, mc)
+                    || !ChestRegistry.isTransferCompatible(activeChest))
+                .distanceSqProvider(mc -> mc != null && mc.player != null
+                    ? mc.player.getPos().squaredDistanceTo(Vec3d.ofCenter(chestPos))
+                    : Double.NaN)
+                .build(),
+            new NavigationListener() {
+                @Override
+                public void onCalculatingPath(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.CALCULATING_PATH;
+                }
+
+                @Override
+                public void onExecuting(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.EXECUTING;
+                }
+
+                @Override
+                public void onReached(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.REACHED;
+                }
+
+                @Override
+                public void onStuck(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.STUCK;
+                }
+
+                @Override
+                public void onFailed(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.FAILED;
+                }
+
+                @Override
+                public void onInvalidated(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.INVALIDATED;
+                }
+
+                @Override
+                public void onCancelled(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.CANCELLED;
+                }
+            }
+        );
+        latestNavigationState = NavigationSessionState.CALCULATING_PATH;
+    }
+
+    private NavigationSessionState currentNavigationState() {
+        return navigationHandle != null ? navigationHandle.state() : latestNavigationState;
+    }
+
+    private void cancelNavigation() {
+        if (navigationHandle != null) {
+            dev.nhann.botmanager.BotManagerMod.getNavigationController().cancel(navigationHandle);
+            navigationHandle = null;
+        }
+        latestNavigationState = null;
+    }
+
+    private void pauseForInputLock() {
+        cancelNavigation();
+        if (phase == Phase.INTERACTING) {
+            phase = Phase.NAVIGATING;
+            phaseTicks = 0;
+            interactionAttempts = 0;
+        }
     }
 
     protected abstract String actionLabel();

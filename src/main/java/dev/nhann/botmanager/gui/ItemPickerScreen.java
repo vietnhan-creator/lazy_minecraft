@@ -31,7 +31,7 @@ public class ItemPickerScreen extends Screen {
     private record ItemEntry(String id, ItemStack stack, String displayName) {}
 
     public ItemPickerScreen(Screen parent, Consumer<String> onSelect) {
-        super(Text.literal("Select Craftable Item"));
+        super(Text.literal("Choose Crafting Output"));
         this.parent = parent;
         this.onSelect = onSelect;
     }
@@ -101,16 +101,19 @@ public class ItemPickerScreen extends Screen {
         GuiRenderer.drawOutline(context, mx, my, mw, mh, GuiColors.ACCENT);
         
         int gx = mx + 10, gy = my + GRID_TOP_OFFSET;
-        context.drawCenteredTextWithShadow(textRenderer, "Auto Craft Picker", mx + mw / 2, my + 8, GuiColors.ACCENT);
-        context.drawText(textRenderer, "Craftable Items", mx + 12, gy - 12, GuiColors.TEXT_MUTED, false);
+        context.drawCenteredTextWithShadow(textRenderer, "Choose Crafting Output", mx + mw / 2, my + 8, GuiColors.ACCENT);
+        context.drawText(textRenderer, "Crafting Outputs", mx + 12, gy - 12, GuiColors.TEXT_MUTED, false);
         
         int sbY = my + 25;
         context.fill(mx + 10, sbY, mx + mw - 10, sbY + 16, GuiColors.BG_LIGHT);
         GuiRenderer.drawOutline(context, mx + 10, sbY, mw - 20, 16, GuiColors.ACCENT);
         
-        String displaySearch = searchText;
-        if ((System.currentTimeMillis() / 500) % 2 == 0) displaySearch += "|";
-        context.drawText(textRenderer, displaySearch, mx + 15, sbY + 4, GuiColors.TEXT, false);
+        String displaySearch = searchText.isBlank() ? "Search items..." : searchText;
+        int searchColor = searchText.isBlank() ? GuiColors.TEXT_MUTED : GuiColors.TEXT;
+        if (!searchText.isBlank() && (System.currentTimeMillis() / 500) % 2 == 0) {
+            displaySearch += "|";
+        }
+        context.drawText(textRenderer, displaySearch, mx + 15, sbY + 4, searchColor, false);
         
         int cols = GRID_COLUMNS;
         int size = GRID_CELL_SIZE;
@@ -146,7 +149,7 @@ public class ItemPickerScreen extends Screen {
             context.fill(scrollbarX, sbHandleY, scrollbarX + 2, sbHandleY + sbH, GuiColors.ACCENT);
         }
         
-        context.drawText(textRenderer, "Esc: Back", mx + 10, my + mh - 12, GuiColors.TEXT_MUTED, false);
+        context.drawText(textRenderer, "Esc to go back", mx + 10, my + mh - 12, GuiColors.TEXT_MUTED, false);
     }
 
     @Override

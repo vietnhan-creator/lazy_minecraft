@@ -15,16 +15,16 @@ public class TakeNode extends AbstractChestTransferNode {
     @Override
     public List<NodeSetting> getSettings() {
         return List.of(
-            new NodeSetting("chestId", "Chest", NodeSetting.Kind.SELECT, "Target chest", chestId, chestSelectOptions()),
+            new NodeSetting("chestId", "Container", NodeSetting.Kind.SELECT, "Target chest", chestId, chestSelectOptions()),
             new NodeSetting(
                 "filterProfileId",
-                "Filter",
+                "Item Filter",
                 NodeSetting.Kind.SELECT,
                 "Filter profile",
                 filterProfileId,
                 filterSelectOptions()
             ),
-            new NodeSetting("maxItems", "Max Items", NodeSetting.Kind.INTEGER, "0 means take everything", maxItems, List.of())
+            new NodeSetting("maxItems", "Maximum Items", NodeSetting.Kind.INTEGER, "0 means take everything", maxItems, List.of())
         );
     }
 

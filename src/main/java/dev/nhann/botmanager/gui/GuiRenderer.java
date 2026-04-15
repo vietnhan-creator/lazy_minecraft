@@ -24,9 +24,15 @@ public final class GuiRenderer {
         int textColor = active ? GuiColors.ACCENT : GuiColors.TEXT;
         context.fill(rect.x(), rect.y(), rect.right(), rect.bottom(), fill);
         drawOutline(context, rect.x(), rect.y(), rect.width(), rect.height(), active ? GuiColors.ACCENT : GuiColors.BORDER);
-        int textX = rect.x() + (rect.width() - textRenderer.getWidth(label)) / 2;
         int textY = rect.y() + (rect.height() - textRenderer.fontHeight) / 2;
-        context.drawText(textRenderer, label, textX, textY, textColor, false);
+        int maxTextWidth = rect.width() - 8;
+        if (textRenderer.getWidth(label) <= maxTextWidth) {
+            int textX = rect.x() + (rect.width() - textRenderer.getWidth(label)) / 2;
+            context.drawText(textRenderer, label, textX, textY, textColor, false);
+            return;
+        }
+
+        drawTextWithClipping(context, textRenderer, label, rect.x() + 4, textY, maxTextWidth, textColor);
     }
 
     public static int drawLabelValue(

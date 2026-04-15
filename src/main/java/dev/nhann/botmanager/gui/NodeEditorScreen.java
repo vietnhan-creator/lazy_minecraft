@@ -171,7 +171,7 @@ public class NodeEditorScreen extends Screen {
             return null;
         }
 
-        String label = "Editing: " + profile.getName();
+        String label = "Current Profile: " + profile.getName();
         int labelW = Math.min(Math.max(140, textRenderer.getWidth(label) + 16), availableLabelW);
         GuiRenderer.Rect labelRect = new GuiRenderer.Rect(startX, TOOLBAR_Y, labelW, TOOLBAR_BUTTON_H);
         GuiRenderer.Rect saveRect = new GuiRenderer.Rect(labelRect.right() + TOOLBAR_GAP, TOOLBAR_Y, saveW, TOOLBAR_BUTTON_H);
@@ -311,7 +311,7 @@ public class NodeEditorScreen extends Screen {
     }
 
     public NodeEditorScreen(Screen parent) {
-        super(Text.literal("Action Pipeline Editor"));
+        super(Text.literal("Pipeline Editor"));
         this.parent = parent;
         this.graph = BotManagerMod.getOrchestrator().getGraph();
 
@@ -399,7 +399,14 @@ public class NodeEditorScreen extends Screen {
             renderProfileModal(context, mouseX, mouseY);
         }
 
-        context.drawText(textRenderer, "LMB: Drag | Shift+LMB: Link | RMB: Menu | Ctrl+Z/Y: History", 10, height - 20, GuiColors.TEXT_MUTED, false);
+        context.drawText(
+            textRenderer,
+            "Left Click: Drag | Shift + Left Click: Link | Right Click: Add | Middle Click: Pan | Ctrl + Z/Y: Undo/Redo",
+            10,
+            height - 20,
+            GuiColors.TEXT_MUTED,
+            false
+        );
     }
 
     private void renderToolbar(DrawContext context, int mouseX, int mouseY) {
@@ -425,7 +432,7 @@ public class NodeEditorScreen extends Screen {
             return;
         }
 
-        String label = "Editing: " + activeProfile.getName();
+        String label = "Current Profile: " + activeProfile.getName();
         context.fill(
             layout.labelRect().x(),
             layout.labelRect().y(),
@@ -464,7 +471,7 @@ public class NodeEditorScreen extends Screen {
         boolean closeHovered = layout.closeRect().contains(mouseX, mouseY);
         context.drawText(textRenderer, "X", layout.closeRect().x() + 4, layout.closeRect().y() + 4, closeHovered ? GuiColors.ERROR : GuiColors.TEXT_MUTED, false);
 
-        String summary = "Current canvas: " + graph.getNodes().size() + " nodes, " + graph.getConnections().size() + " links";
+        String summary = "Current pipeline: " + graph.getNodes().size() + " nodes, " + graph.getConnections().size() + " links";
         context.drawText(textRenderer, summary, layout.x() + 12, layout.y() + 28, GuiColors.TEXT_MUTED, false);
 
         drawProfileTextField(
@@ -502,7 +509,7 @@ public class NodeEditorScreen extends Screen {
         if (profiles.isEmpty()) {
             context.drawText(
                 textRenderer,
-                "No saved profiles yet. Create one from the current canvas.",
+                "No saved profiles yet. Create one from the current pipeline.",
                 layout.listRect().x() + 12,
                 layout.listRect().y() + 12,
                 GuiColors.TEXT_MUTED,
@@ -520,7 +527,7 @@ public class NodeEditorScreen extends Screen {
 
         context.drawText(
             textRenderer,
-            "Load a profile here, then use Save on the toolbar to update the profile you're editing.",
+            "Load a profile here, then use Save in the toolbar to update the profile you're editing.",
             layout.x() + 12,
             layout.y() + layout.height() - 24,
             GuiColors.TEXT_MUTED,
@@ -528,7 +535,7 @@ public class NodeEditorScreen extends Screen {
         );
         context.drawText(
             textRenderer,
-            "Enter saves focused text. Esc closes the profile window.",
+            "Enter saves text. Esc closes this window.",
             layout.x() + 12,
             layout.y() + layout.height() - 12,
             GuiColors.TEXT_MUTED,
@@ -592,7 +599,7 @@ public class NodeEditorScreen extends Screen {
             renaming,
             rowLayout.renameRect().contains(mouseX, mouseY)
         );
-        GuiRenderer.drawButton(context, textRenderer, rowLayout.deleteRect(), "Delete", false, rowLayout.deleteRect().contains(mouseX, mouseY));
+        GuiRenderer.drawButton(context, textRenderer, rowLayout.deleteRect(), "Remove", false, rowLayout.deleteRect().contains(mouseX, mouseY));
     }
 
     private void drawProfileTextField(DrawContext context, GuiRenderer.Rect rect, String value, boolean focused, String placeholder) {
@@ -618,12 +625,12 @@ public class NodeEditorScreen extends Screen {
         int mx = (width - mw) / 2, my = (height - mh) / 2;
         
         GuiRenderer.drawPanel(context, mx, my, mw, mh);
-        context.drawCenteredTextWithShadow(textRenderer, "Clear all nodes?", mx + mw/2, my + 10, GuiColors.TEXT);
+        context.drawCenteredTextWithShadow(textRenderer, "Clear the current pipeline?", mx + mw / 2, my + 10, GuiColors.TEXT);
         
         GuiRenderer.Rect yes = new GuiRenderer.Rect(mx + 10, my + 30, 65, 20);
         GuiRenderer.Rect no = new GuiRenderer.Rect(mx + mw - 75, my + 30, 65, 20);
         
-        GuiRenderer.drawButton(context, textRenderer, yes, "Delete All", false, yes.contains(mouseX, mouseY));
+        GuiRenderer.drawButton(context, textRenderer, yes, "Clear All", false, yes.contains(mouseX, mouseY));
         GuiRenderer.drawButton(context, textRenderer, no, "Cancel", false, no.contains(mouseX, mouseY));
     }
 
@@ -745,13 +752,13 @@ public class NodeEditorScreen extends Screen {
 
         String roleText = "[" + node.getRole().getLabel() + "]";
         context.drawText(textRenderer, roleText, x + w - textRenderer.getWidth(roleText) - 5, y + 5, GuiColors.ACCENT, false);
-        context.drawText(textRenderer, node.getStatus().name(), x + 5, y + 20, GuiColors.TEXT_MUTED, false);
+        context.drawText(textRenderer, UiText.humanizeIdentifier(node.getStatus().name()), x + 5, y + 20, GuiColors.TEXT_MUTED, false);
 
         // Side Pins
         context.fill(x - 3, y + 27, x + 3, y + 33, GuiColors.BORDER); // IN
         context.fill(x + w - 3, y + 27, x + w + 3, y + 33, GuiColors.ACCENT); // OUT
 
-        context.drawText(textRenderer, "⚙", x + w - 30, y + h - 12, (tMouseX >= x + w - 32 && tMouseX < x + w - 18 && tMouseY >= y + h - 15) ? GuiColors.TEXT : GuiColors.TEXT_MUTED, false);
+        context.drawText(textRenderer, "Ed", x + w - 30, y + h - 12, (tMouseX >= x + w - 32 && tMouseX < x + w - 18 && tMouseY >= y + h - 15) ? GuiColors.TEXT : GuiColors.TEXT_MUTED, false);
         context.drawText(textRenderer, "X", x + w - 12, y + h - 12, (tMouseX >= x + w - 15 && tMouseX < x + w && tMouseY >= y + h - 15) ? 0xFFFF4444 : GuiColors.TEXT_MUTED, false);
     }
 
@@ -761,7 +768,7 @@ public class NodeEditorScreen extends Screen {
         int mx = (width - mw) / 2, my = (height - mh) / 2;
         GuiRenderer.drawPanel(context, mx, my, mw, mh);
         GuiRenderer.drawOutline(context, mx, my, mw, mh, GuiColors.ACCENT);
-        context.drawText(textRenderer, "Settings: " + NodeRegistry.getDisplayNameFor(settingsNode), mx + 10, my + 10, GuiColors.ACCENT, false);
+        context.drawText(textRenderer, "Node Settings: " + NodeRegistry.getDisplayNameFor(settingsNode), mx + 10, my + 10, GuiColors.ACCENT, false);
         context.drawText(textRenderer, "X", mx + mw - 20, my + 10, mouseX >= mx + mw - 25 && mouseX < mx + mw && mouseY >= my && mouseY < my + 20 ? 0xFFFF4444 : GuiColors.TEXT_MUTED, false);
 
         int listY = my + 30;
@@ -782,15 +789,19 @@ public class NodeEditorScreen extends Screen {
             if (s.kind() == NodeSetting.Kind.BLOCK_PICKER && !displayVal.isEmpty()) {
                 try {
                     displayVal = net.minecraft.registry.Registries.BLOCK.get(net.minecraft.util.Identifier.of(displayVal)).getName().getString();
-                } catch (Exception e) { displayVal = "Unknown Block"; }
+                } catch (Exception e) { displayVal = "Unavailable Block"; }
             } else if (s.kind() == NodeSetting.Kind.ITEM_PICKER && !displayVal.isEmpty()) {
                 try {
                     displayVal = net.minecraft.registry.Registries.ITEM.get(net.minecraft.util.Identifier.of(displayVal)).getName().getString();
-                } catch (Exception e) { displayVal = "Unknown Item"; }
-            } else if (s.kind() == NodeSetting.Kind.SELECT) {
-                displayVal = s.displayValue(s.defaultValue());
+                } catch (Exception e) { displayVal = "Unavailable Item"; }
+            } else if (s.kind() == NodeSetting.Kind.SELECT || s.kind() == NodeSetting.Kind.ENUM) {
+                displayVal = UiText.humanizeIdentifier(s.displayValue(s.defaultValue()));
+            } else if (s.kind() == NodeSetting.Kind.BOOLEAN) {
+                displayVal = UiText.toggle(Boolean.TRUE.equals(s.defaultValue()));
             } else if (s.kind() == NodeSetting.Kind.BLOCK_PICKER || s.kind() == NodeSetting.Kind.ITEM_PICKER) {
-                displayVal = "None Selected";
+                displayVal = "Choose...";
+            } else if (s.kind() == NodeSetting.Kind.ACTION) {
+                displayVal = "Apply";
             } else {
                 displayVal = focused ? focusBuffer : (s.defaultValue() != null ? s.defaultValue().toString() : "");
             }
@@ -799,7 +810,7 @@ public class NodeEditorScreen extends Screen {
             sy += 22;
         }
         context.disableScissor();
-        context.drawText(textRenderer, "Enter: Save | Esc: Close", mx + 10, my + mh - 12, GuiColors.TEXT_MUTED, false);
+        context.drawText(textRenderer, "Enter to save | Esc to close", mx + 10, my + mh - 12, GuiColors.TEXT_MUTED, false);
     }
 
     private void commitFocusBuffer() {
@@ -1036,8 +1047,7 @@ public class NodeEditorScreen extends Screen {
     private void handleSettingClick(NodeSetting s) {
         if (s.kind() == NodeSetting.Kind.BOOLEAN) settingsNode.setSetting(s.key(), !(boolean)s.defaultValue());
         else if (s.kind() == NodeSetting.Kind.ENUM) {
-            int idx = (s.options().indexOf(s.defaultValue().toString()) + 1) % s.options().size();
-            settingsNode.setSetting(s.key(), s.options().get(idx));
+            settingsNode.setSetting(s.key(), s.nextOptionValue(s.defaultValue()));
         } else if (s.kind() == NodeSetting.Kind.SELECT) {
             settingsNode.setSetting(s.key(), s.nextOptionValue(s.defaultValue()));
         }

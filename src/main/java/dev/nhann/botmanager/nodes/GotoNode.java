@@ -156,7 +156,7 @@ public class GotoNode extends AbstractPipelineNode {
             new NodeSetting("targetZ", "Target Z", NodeSetting.Kind.INTEGER, "Target Z coordinate", targetZ, List.of()),
             new NodeSetting(
                 "toleranceBlocks",
-                "Tolerance",
+                "Arrival Range",
                 NodeSetting.Kind.INTEGER,
                 "Goal tolerance in blocks",
                 toleranceBlocks,
