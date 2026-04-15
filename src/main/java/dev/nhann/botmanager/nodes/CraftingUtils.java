@@ -1,6 +1,9 @@
 package dev.nhann.botmanager.nodes;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -58,7 +61,8 @@ public final class CraftingUtils {
     public enum RecipeSource {
         INTEGRATED_MANAGER,
         CLIENT_MANAGER,
-        RECIPE_BOOK
+        RECIPE_BOOK,
+        OFFLINE_VANILLA
     }
 
     public record CraftingRecipeCandidate(
@@ -70,14 +74,21 @@ public final class CraftingUtils {
         boolean requiresCraftingTable,
         String recipeKey,
         boolean availableInRecipeBook,
-        RecipeSource source
+        RecipeSource source,
+        OfflineVanillaCraftingCatalog.ManualRecipe manualRecipe
     ) {
+        public boolean usesManualPlacement() {
+            return manualRecipe != null;
+        }
     }
 
     public record CraftableOutput(String outputId, String displayName, ItemStack previewStack) {
     }
 
-    public record IngredientRequirement(String itemId, String displayName, ItemStack previewStack, int count) {
+    public record IngredientRequirement(List<String> itemIds, String displayName, ItemStack previewStack, int count) {
+        public String primaryItemId() {
+            return itemIds != null && !itemIds.isEmpty() ? itemIds.getFirst() : null;
+        }
     }
 
     private record RecipeBookCatalog(
@@ -127,6 +138,9 @@ public final class CraftingUtils {
         if (candidate == null) {
             return List.of();
         }
+        if (candidate.manualRecipe() != null) {
+            return resolveManualIngredientRequirements(candidate.manualRecipe());
+        }
         return resolveIngredientRequirements(candidate.entry(), createContext(client));
     }
 
@@ -134,12 +148,18 @@ public final class CraftingUtils {
         if (player == null || candidate == null) {
             return false;
         }
+        if (candidate.manualRecipe() != null) {
+            return !resolveManualIngredientSelection(candidate.manualRecipe(), snapshotInventoryCounts(player)).isEmpty();
+        }
         return candidate.entry().isCraftable(createRecipeFinder(player));
     }
 
     public static boolean isRecipeReady(MinecraftClient client, CraftingRecipeCandidate candidate) {
         if (candidate == null) {
             return false;
+        }
+        if (candidate.source() == RecipeSource.OFFLINE_VANILLA) {
+            return true;
         }
         if (candidate.source() == RecipeSource.CLIENT_MANAGER) {
             return true;
@@ -224,17 +244,19 @@ public final class CraftingUtils {
 
         Map<String, List<CraftingRecipeCandidate>> recipesByOutput = new LinkedHashMap<>();
         Map<String, CraftableOutput> outputs = new LinkedHashMap<>();
-        Set<Integer> seenRecipeIds = new HashSet<>();
+        Set<String> seenRecipeKeys = new HashSet<>();
 
-        if (populateIntegratedServerRecipes(client, context, recipeBookIds, recipesByOutput, outputs, seenRecipeIds)) {
-            populateRecipeBookRecipes(client, context, recipesByOutput, outputs, seenRecipeIds);
+        if (populateIntegratedServerRecipes(client, context, recipeBookIds, recipesByOutput, outputs, seenRecipeKeys)) {
+            populateRecipeBookRecipes(client, context, recipesByOutput, outputs, seenRecipeKeys);
+            populateOfflineVanillaRecipes(recipesByOutput, outputs, seenRecipeKeys);
             RecipeBookCatalog catalog = freezeCatalog(recipesByOutput, outputs, recipeBookIds);
             cachedCatalog = new CachedRecipeBookCatalog(sessionKey, worldTime, catalog);
             return catalog;
         }
 
-        populateClientManagerRecipes(client, context, recipeBookIds, recipesByOutput, outputs, seenRecipeIds);
-        populateRecipeBookRecipes(client, context, recipesByOutput, outputs, seenRecipeIds);
+        populateClientManagerRecipes(client, context, recipeBookIds, recipesByOutput, outputs, seenRecipeKeys);
+        populateRecipeBookRecipes(client, context, recipesByOutput, outputs, seenRecipeKeys);
+        populateOfflineVanillaRecipes(recipesByOutput, outputs, seenRecipeKeys);
         RecipeBookCatalog catalog = freezeCatalog(recipesByOutput, outputs, recipeBookIds);
         cachedCatalog = new CachedRecipeBookCatalog(sessionKey, worldTime, catalog);
         return catalog;
@@ -245,7 +267,7 @@ public final class CraftingUtils {
         ContextParameterMap context,
         Map<String, List<CraftingRecipeCandidate>> recipesByOutput,
         Map<String, CraftableOutput> outputs,
-        Set<Integer> seenRecipeIds
+        Set<String> seenRecipeKeys
     ) {
         ClientRecipeBook recipeBook = client.player.getRecipeBook();
         for (RecipeResultCollection collection : recipeBook.getOrderedResults()) {
@@ -254,7 +276,7 @@ public final class CraftingUtils {
                     toCandidate(entry, context, getEnabledFeatures(client), null, true, RecipeSource.RECIPE_BOOK),
                     recipesByOutput,
                     outputs,
-                    seenRecipeIds
+                    seenRecipeKeys
                 );
             }
         }
@@ -266,7 +288,7 @@ public final class CraftingUtils {
         Set<Integer> recipeBookIds,
         Map<String, List<CraftingRecipeCandidate>> recipesByOutput,
         Map<String, CraftableOutput> outputs,
-        Set<Integer> seenRecipeIds
+        Set<String> seenRecipeKeys
     ) {
         IntegratedServer server = getIntegratedServer(client);
         if (server == null) {
@@ -293,7 +315,7 @@ public final class CraftingUtils {
                     ),
                     recipesByOutput,
                     outputs,
-                    seenRecipeIds
+                    seenRecipeKeys
                 )
             );
         }
@@ -306,7 +328,7 @@ public final class CraftingUtils {
         Set<Integer> recipeBookIds,
         Map<String, List<CraftingRecipeCandidate>> recipesByOutput,
         Map<String, CraftableOutput> outputs,
-        Set<Integer> seenRecipeIds
+        Set<String> seenRecipeKeys
     ) {
         Object clientRecipeManager = RecipeIntrospectionHelper.getClientRecipeManager(client);
         if (clientRecipeManager == null) {
@@ -338,12 +360,24 @@ public final class CraftingUtils {
                     ),
                     recipesByOutput,
                     outputs,
-                    seenRecipeIds
+                    seenRecipeKeys
                 )
             );
             populatedAny |= displayed;
         }
         return populatedAny;
+    }
+
+    private static void populateOfflineVanillaRecipes(
+        Map<String, List<CraftingRecipeCandidate>> recipesByOutput,
+        Map<String, CraftableOutput> outputs,
+        Set<String> seenRecipeKeys
+    ) {
+        for (List<OfflineVanillaCraftingCatalog.ManualRecipe> recipes : OfflineVanillaCraftingCatalog.getCatalog().recipesByOutput().values()) {
+            for (OfflineVanillaCraftingCatalog.ManualRecipe recipe : recipes) {
+                addCandidate(toCandidate(recipe), recipesByOutput, outputs, seenRecipeKeys);
+            }
+        }
     }
 
     private static RecipeBookCatalog freezeCatalog(
@@ -362,12 +396,12 @@ public final class CraftingUtils {
         CraftingRecipeCandidate candidate,
         Map<String, List<CraftingRecipeCandidate>> recipesByOutput,
         Map<String, CraftableOutput> outputs,
-        Set<Integer> seenRecipeIds
+        Set<String> seenRecipeKeys
     ) {
         if (candidate == null) {
             return;
         }
-        if (!seenRecipeIds.add(candidate.recipeId().index())) {
+        if (!seenRecipeKeys.add(buildCandidateKey(candidate))) {
             return;
         }
 
@@ -423,7 +457,27 @@ public final class CraftingUtils {
             requiresCraftingTable(display),
             recipeKey,
             availableInRecipeBook,
-            source
+            source,
+            null
+        );
+    }
+
+    private static CraftingRecipeCandidate toCandidate(OfflineVanillaCraftingCatalog.ManualRecipe recipe) {
+        if (recipe == null || recipe.outputId() == null || recipe.outputId().isBlank() || recipe.previewStack().isEmpty()) {
+            return null;
+        }
+
+        return new CraftingRecipeCandidate(
+            null,
+            null,
+            recipe.outputId(),
+            recipe.displayName(),
+            recipe.previewStack().copy(),
+            recipe.requiresCraftingTable(),
+            recipe.recipeKey(),
+            false,
+            RecipeSource.OFFLINE_VANILLA,
+            recipe
         );
     }
 
@@ -502,8 +556,9 @@ public final class CraftingUtils {
                 continue;
             }
 
-            ingredients.computeIfAbsent(itemId.toString(), ignored ->
-                new IngredientAccumulator(stack.getName().getString(), stack.copy())
+            String normalizedItemId = itemId.toString();
+            ingredients.computeIfAbsent(normalizedItemId, ignored ->
+                new IngredientAccumulator(List.of(normalizedItemId), stack.getName().getString(), stack.copy())
             ).increment();
         }
 
@@ -511,7 +566,43 @@ public final class CraftingUtils {
         for (Map.Entry<String, IngredientAccumulator> entrySet : ingredients.entrySet()) {
             IngredientAccumulator accumulator = entrySet.getValue();
             resolved.add(new IngredientRequirement(
-                entrySet.getKey(),
+                accumulator.itemIds,
+                accumulator.displayName,
+                accumulator.previewStack.copy(),
+                accumulator.count
+            ));
+        }
+        return List.copyOf(resolved);
+    }
+
+    private static List<IngredientRequirement> resolveManualIngredientRequirements(
+        OfflineVanillaCraftingCatalog.ManualRecipe recipe
+    ) {
+        if (recipe == null || recipe.ingredients() == null || recipe.ingredients().isEmpty()) {
+            return List.of();
+        }
+
+        Map<String, IngredientAccumulator> ingredients = new LinkedHashMap<>();
+        for (OfflineVanillaCraftingCatalog.ManualIngredient ingredient : recipe.ingredients()) {
+            if (ingredient == null || ingredient.acceptedItemIds().isEmpty() || ingredient.previewStack().isEmpty()) {
+                continue;
+            }
+
+            String key = String.join("|", ingredient.acceptedItemIds());
+            ingredients.computeIfAbsent(
+                key,
+                ignored -> new IngredientAccumulator(
+                    ingredient.acceptedItemIds(),
+                    ingredient.displayName(),
+                    ingredient.previewStack().copy()
+                )
+            ).increment();
+        }
+
+        List<IngredientRequirement> resolved = new ArrayList<>();
+        for (IngredientAccumulator accumulator : ingredients.values()) {
+            resolved.add(new IngredientRequirement(
+                accumulator.itemIds,
                 accumulator.displayName,
                 accumulator.previewStack.copy(),
                 accumulator.count
@@ -521,11 +612,13 @@ public final class CraftingUtils {
     }
 
     private static final class IngredientAccumulator {
+        private final List<String> itemIds;
         private final String displayName;
         private final ItemStack previewStack;
         private int count;
 
-        private IngredientAccumulator(String displayName, ItemStack previewStack) {
+        private IngredientAccumulator(List<String> itemIds, String displayName, ItemStack previewStack) {
+            this.itemIds = itemIds == null ? List.of() : List.copyOf(itemIds);
             this.displayName = displayName;
             this.previewStack = previewStack;
             this.count = 0;
@@ -566,6 +659,120 @@ public final class CraftingUtils {
             return false;
         }
         return buildCatalog(client).recipeBookIds().contains(recipeId.index());
+    }
+
+    public static List<String> resolveManualIngredientSelection(
+        CraftingRecipeCandidate candidate,
+        Map<String, Integer> availableItemCounts
+    ) {
+        if (candidate == null || candidate.manualRecipe() == null) {
+            return List.of();
+        }
+        return resolveManualIngredientSelection(candidate.manualRecipe(), availableItemCounts);
+    }
+
+    private static List<String> resolveManualIngredientSelection(
+        OfflineVanillaCraftingCatalog.ManualRecipe recipe,
+        Map<String, Integer> availableItemCounts
+    ) {
+        if (recipe == null || recipe.ingredients() == null || recipe.ingredients().isEmpty()) {
+            return List.of();
+        }
+        if (availableItemCounts == null || availableItemCounts.isEmpty()) {
+            return List.of();
+        }
+
+        Map<String, Integer> remainingItems = new HashMap<>(availableItemCounts);
+        List<Integer> ingredientIndexes = new ArrayList<>();
+        for (int i = 0; i < recipe.ingredients().size(); i++) {
+            OfflineVanillaCraftingCatalog.ManualIngredient ingredient = recipe.ingredients().get(i);
+            if (ingredient != null && !ingredient.acceptedItemIds().isEmpty()) {
+                ingredientIndexes.add(i);
+            }
+        }
+
+        ingredientIndexes.sort(Comparator.comparingInt(index -> recipe.ingredients().get(index).acceptedItemIds().size()));
+        String[] assignments = new String[recipe.ingredients().size()];
+        if (!assignManualIngredients(recipe, ingredientIndexes, 0, assignments, remainingItems)) {
+            return List.of();
+        }
+
+        List<String> resolved = new ArrayList<>(assignments.length);
+        Collections.addAll(resolved, assignments);
+        return Collections.unmodifiableList(resolved);
+    }
+
+    private static boolean assignManualIngredients(
+        OfflineVanillaCraftingCatalog.ManualRecipe recipe,
+        List<Integer> ingredientIndexes,
+        int depth,
+        String[] assignments,
+        Map<String, Integer> remainingItems
+    ) {
+        if (depth >= ingredientIndexes.size()) {
+            return true;
+        }
+
+        int ingredientIndex = ingredientIndexes.get(depth);
+        OfflineVanillaCraftingCatalog.ManualIngredient ingredient = recipe.ingredients().get(ingredientIndex);
+        List<String> options = new ArrayList<>(ingredient.acceptedItemIds());
+        options.sort((left, right) -> Integer.compare(
+            remainingItems.getOrDefault(right, 0),
+            remainingItems.getOrDefault(left, 0)
+        ));
+
+        for (String option : options) {
+            int availableCount = remainingItems.getOrDefault(option, 0);
+            if (availableCount <= 0) {
+                continue;
+            }
+
+            remainingItems.put(option, availableCount - 1);
+            assignments[ingredientIndex] = option;
+            if (assignManualIngredients(recipe, ingredientIndexes, depth + 1, assignments, remainingItems)) {
+                return true;
+            }
+            assignments[ingredientIndex] = null;
+            remainingItems.put(option, availableCount);
+        }
+
+        return false;
+    }
+
+    private static Map<String, Integer> snapshotInventoryCounts(ClientPlayerEntity player) {
+        Map<String, Integer> counts = new HashMap<>();
+        if (player == null) {
+            return counts;
+        }
+
+        for (int i = 0; i < 36 && i < player.getInventory().size(); i++) {
+            ItemStack stack = player.getInventory().getStack(i);
+            if (stack.isEmpty()) {
+                continue;
+            }
+
+            Identifier itemId = Registries.ITEM.getId(stack.getItem());
+            if (itemId != null) {
+                counts.merge(itemId.toString(), stack.getCount(), Integer::sum);
+            }
+        }
+        return counts;
+    }
+
+    private static String buildCandidateKey(CraftingRecipeCandidate candidate) {
+        if (candidate == null) {
+            return "";
+        }
+        if (candidate.source() == RecipeSource.OFFLINE_VANILLA) {
+            return "offline:" + candidate.recipeKey();
+        }
+        if (candidate.recipeKey() != null && !candidate.recipeKey().isBlank()) {
+            return candidate.recipeKey();
+        }
+        if (candidate.recipeId() != null) {
+            return "network:" + candidate.recipeId().index();
+        }
+        return candidate.source() + ":" + candidate.outputId() + ":" + candidate.displayName();
     }
 
     private static String buildCatalogSessionKey(MinecraftClient client) {

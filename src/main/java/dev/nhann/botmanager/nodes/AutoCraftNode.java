@@ -4,6 +4,7 @@ import baritone.api.BaritoneAPI;
 import baritone.api.pathing.goals.GoalNear;
 import dev.nhann.botmanager.orchestrator.InputLockManager;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.HashMap;
 import java.util.List;
@@ -406,7 +407,7 @@ public class AutoCraftNode extends AbstractPipelineNode {
             }
             case NO_RECIPE -> handleTableRequirementUnavailable(
                 client,
-                "Crafting table required but no synced recipe is known"
+                "Crafting table required but no known recipe is available"
             );
             case MISSING_INGREDIENTS -> handleTableRequirementUnavailable(
                 client,
@@ -606,6 +607,17 @@ public class AutoCraftNode extends AbstractPipelineNode {
             }
         }
 
+        AbstractCraftingScreenHandler handler = getActiveCraftingHandler(client);
+        if (handler == null) {
+            return;
+        }
+
+        if (candidate.usesManualPlacement() && isExpectedOutput(handler.getOutputSlot().getStack(), getActiveOutputItemId())) {
+            internalState = State.TAKING_RESULT;
+            stateTicks = 0;
+            return;
+        }
+
         if (!CraftingUtils.isRecipeReady(client, candidate)
             && !CraftingUtils.requestIntegratedRecipeUnlock(client, candidate)) {
             handleActiveCraftUnavailable(client, "Recipe is unavailable for " + candidate.displayName());
@@ -624,17 +636,21 @@ public class AutoCraftNode extends AbstractPipelineNode {
             return;
         }
 
-        AbstractCraftingScreenHandler handler = getActiveCraftingHandler(client);
-        if (handler == null) {
-            return;
+        if (candidate.usesManualPlacement()) {
+            if (!fillManualCraftingGrid(client, handler, candidate)) {
+                return;
+            }
+        } else {
+            client.interactionManager.clickRecipe(handler.syncId, candidate.recipeId(), false);
+            client.player.onRecipeDisplayed(candidate.recipeId());
         }
-
-        client.interactionManager.clickRecipe(handler.syncId, candidate.recipeId(), false);
-        client.player.onRecipeDisplayed(candidate.recipeId());
         outputWaitTicks = 0;
         internalState = State.WAITING_OUTPUT;
         stateTicks = 0;
-        setStatus(NodeStatus.RUNNING, "Filling recipe for " + candidate.displayName() + "...");
+        setStatus(
+            NodeStatus.RUNNING,
+            (candidate.usesManualPlacement() ? "Placing recipe for " : "Filling recipe for ") + candidate.displayName() + "..."
+        );
     }
 
     private void tickWaitingOutput(MinecraftClient client) {
@@ -679,7 +695,11 @@ public class AutoCraftNode extends AbstractPipelineNode {
             return;
         }
 
-        handleActiveCraftUnavailable(client, "Recipe did not populate output for " + candidate.displayName());
+        handleActiveCraftUnavailable(
+            client,
+            (candidate.usesManualPlacement() ? "Manual recipe did not populate output for " : "Recipe did not populate output for ")
+                + candidate.displayName()
+        );
     }
 
     private void tickTakingResult(MinecraftClient client) {
@@ -943,9 +963,9 @@ public class AutoCraftNode extends AbstractPipelineNode {
 
             for (CraftingUtils.IngredientRequirement requirement : CraftingUtils.getResolvedIngredients(client, candidate)) {
                 int neededAmount = requirement.count() * craftsNeeded;
-                ResolveResult ingredientResult = resolveCraftRequirement(
+                ResolveResult ingredientResult = resolveCraftRequirementForIngredientOptions(
                     client,
-                    requirement.itemId(),
+                    requirement,
                     neededAmount,
                     workingItems,
                     new HashSet<>(visiting),
@@ -970,6 +990,78 @@ public class AutoCraftNode extends AbstractPipelineNode {
                     new DependencyPlan(targetItemId, requiredCount, candidate.displayName(), List.copyOf(prerequisitePlans))
                 );
             }
+        }
+
+        return new ResolveResult(false, null);
+    }
+
+    private ResolveResult resolveCraftRequirementForIngredientOptions(
+        MinecraftClient client,
+        CraftingUtils.IngredientRequirement requirement,
+        int requiredCount,
+        Map<String, Integer> availableItems,
+        Set<String> visiting,
+        int depth
+    ) {
+        if (requirement == null || requirement.itemIds() == null || requirement.itemIds().isEmpty()) {
+            return new ResolveResult(false, null);
+        }
+
+        if (requiredCount <= 0) {
+            return new ResolveResult(true, null);
+        }
+
+        return resolveCraftRequirementAcrossAlternatives(
+            client,
+            requirement.itemIds(),
+            requiredCount,
+            availableItems,
+            visiting,
+            depth
+        );
+    }
+
+    private ResolveResult resolveCraftRequirementAcrossAlternatives(
+        MinecraftClient client,
+        List<String> itemIds,
+        int remainingCount,
+        Map<String, Integer> availableItems,
+        Set<String> visiting,
+        int depth
+    ) {
+        if (remainingCount <= 0) {
+            return new ResolveResult(true, null);
+        }
+
+        for (String itemId : itemIds) {
+            if (itemId == null || itemId.isBlank()) {
+                continue;
+            }
+
+            Map<String, Integer> workingItems = new HashMap<>(availableItems);
+            ResolveResult currentResult = resolveCraftRequirement(client, itemId, 1, workingItems, new HashSet<>(visiting), depth);
+            if (!currentResult.resolved()) {
+                continue;
+            }
+
+            ResolveResult remainingResult = resolveCraftRequirementAcrossAlternatives(
+                client,
+                itemIds,
+                remainingCount - 1,
+                workingItems,
+                new HashSet<>(visiting),
+                depth
+            );
+            if (!remainingResult.resolved()) {
+                continue;
+            }
+
+            availableItems.clear();
+            availableItems.putAll(workingItems);
+            return new ResolveResult(
+                true,
+                currentResult.plan() != null ? currentResult.plan() : remainingResult.plan()
+            );
         }
 
         return new ResolveResult(false, null);
@@ -1000,7 +1092,7 @@ public class AutoCraftNode extends AbstractPipelineNode {
             return counts;
         }
 
-        for (int i = 0; i < client.player.getInventory().size(); i++) {
+        for (int i = 0; i < 36 && i < client.player.getInventory().size(); i++) {
             ItemStack stack = client.player.getInventory().getStack(i);
             if (stack.isEmpty()) {
                 continue;
@@ -1443,6 +1535,266 @@ public class AutoCraftNode extends AbstractPipelineNode {
             return false;
         }
         return expectedItemId.equals(Registries.ITEM.getId(stack.getItem()).toString());
+    }
+
+    private boolean fillManualCraftingGrid(
+        MinecraftClient client,
+        AbstractCraftingScreenHandler handler,
+        CraftingUtils.CraftingRecipeCandidate candidate
+    ) {
+        if (client.player == null || client.interactionManager == null || candidate == null || candidate.manualRecipe() == null) {
+            return false;
+        }
+
+        List<Slot> inputSlots = getCraftingInputSlots(handler);
+        if (inputSlots.isEmpty()) {
+            stopWithStatus(
+                client,
+                NodeStatus.FAILURE,
+                "Unable to resolve crafting grid slots for " + candidate.displayName(),
+                "Crafting grid unavailable"
+            );
+            return false;
+        }
+
+        int gridWidth = inputSlots.size() == 4 ? 2 : 3;
+        int gridHeight = inputSlots.size() == 4 ? 2 : 3;
+        if (candidate.manualRecipe().width() > gridWidth || candidate.manualRecipe().height() > gridHeight) {
+            handleActiveCraftUnavailable(client, "Recipe does not fit the available crafting grid for " + candidate.displayName());
+            return false;
+        }
+
+        if (!handler.getCursorStack().isEmpty() && !stowCursorStackInPlayerInventory(client, handler)) {
+            stopWithStatus(
+                client,
+                NodeStatus.FAILURE,
+                "Unable to stow carried stack before manual crafting",
+                "Inventory full before crafting"
+            );
+            return false;
+        }
+
+        if (!clearCraftingInputSlots(client, handler, inputSlots)) {
+            stopWithStatus(
+                client,
+                NodeStatus.FAILURE,
+                "Unable to clear crafting grid for " + candidate.displayName(),
+                "Inventory full while clearing crafting grid"
+            );
+            return false;
+        }
+
+        List<String> ingredientSelection = CraftingUtils.resolveManualIngredientSelection(candidate, snapshotInventoryCounts(client));
+        if (ingredientSelection.isEmpty()) {
+            handleActiveCraftUnavailable(client, "Missing materials for " + candidate.displayName());
+            return false;
+        }
+
+        List<String> targetGridItems = buildManualGridAssignment(candidate.manualRecipe(), inputSlots.size(), ingredientSelection);
+        if (targetGridItems.isEmpty()) {
+            stopWithStatus(
+                client,
+                NodeStatus.FAILURE,
+                "Unable to map manual recipe layout for " + candidate.displayName(),
+                "Recipe layout error"
+            );
+            return false;
+        }
+
+        for (int i = 0; i < inputSlots.size(); i++) {
+            String itemId = targetGridItems.get(i);
+            if (itemId == null || itemId.isBlank()) {
+                continue;
+            }
+
+            if (!placeSingleIngredientIntoSlot(client, handler, inputSlots.get(i), itemId)) {
+                if (stateTicks <= CRAFT_SYNC_GRACE_TICKS) {
+                    setStatus(NodeStatus.RUNNING, "Waiting for inventory sync before manual crafting...");
+                } else {
+                    handleActiveCraftUnavailable(client, "Unable to place materials for " + candidate.displayName());
+                }
+                return false;
+            }
+        }
+
+        if (!handler.getCursorStack().isEmpty() && !stowCursorStackInPlayerInventory(client, handler)) {
+            stopWithStatus(
+                client,
+                NodeStatus.FAILURE,
+                "Unable to stow remaining cursor stack after manual crafting",
+                "Inventory full after crafting"
+            );
+            return false;
+        }
+
+        return true;
+    }
+
+    private List<Slot> getCraftingInputSlots(AbstractCraftingScreenHandler handler) {
+        if (handler == null) {
+            return List.of();
+        }
+
+        int inputSlotCount;
+        if (handler instanceof PlayerScreenHandler) {
+            inputSlotCount = 4;
+        } else if (handler instanceof CraftingScreenHandler) {
+            inputSlotCount = 9;
+        } else {
+            return List.of();
+        }
+
+        if (handler.slots.size() <= inputSlotCount) {
+            return List.of();
+        }
+
+        List<Slot> inputSlots = new ArrayList<>(inputSlotCount);
+        for (int slotId = 1; slotId <= inputSlotCount; slotId++) {
+            inputSlots.add(handler.slots.get(slotId));
+        }
+        return List.copyOf(inputSlots);
+    }
+
+    private boolean clearCraftingInputSlots(
+        MinecraftClient client,
+        AbstractCraftingScreenHandler handler,
+        List<Slot> inputSlots
+    ) {
+        if (client.player == null || client.interactionManager == null) {
+            return false;
+        }
+
+        for (Slot inputSlot : inputSlots) {
+            if (inputSlot == null || inputSlot.getStack().isEmpty()) {
+                continue;
+            }
+
+            if (!handler.getCursorStack().isEmpty() && !stowCursorStackInPlayerInventory(client, handler)) {
+                return false;
+            }
+
+            client.interactionManager.clickSlot(handler.syncId, inputSlot.id, 0, SlotActionType.PICKUP, client.player);
+            if (!stowCursorStackInPlayerInventory(client, handler) || !inputSlot.getStack().isEmpty()) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private List<String> buildManualGridAssignment(
+        OfflineVanillaCraftingCatalog.ManualRecipe recipe,
+        int inputSlotCount,
+        List<String> ingredientSelection
+    ) {
+        if (recipe == null || ingredientSelection == null || ingredientSelection.isEmpty()) {
+            return List.of();
+        }
+
+        List<String> assignment = new ArrayList<>(Collections.nCopies(inputSlotCount, null));
+        if (!recipe.shaped()) {
+            int ingredientIndex = 0;
+            for (int slotIndex = 0; slotIndex < assignment.size() && ingredientIndex < ingredientSelection.size(); slotIndex++) {
+                assignment.set(slotIndex, ingredientSelection.get(ingredientIndex++));
+            }
+            return Collections.unmodifiableList(assignment);
+        }
+
+        int gridWidth = inputSlotCount == 4 ? 2 : 3;
+        for (int y = 0; y < recipe.height(); y++) {
+            for (int x = 0; x < recipe.width(); x++) {
+                int recipeIndex = y * recipe.width() + x;
+                int slotIndex = y * gridWidth + x;
+                if (recipeIndex >= ingredientSelection.size() || slotIndex >= assignment.size()) {
+                    return List.of();
+                }
+                assignment.set(slotIndex, ingredientSelection.get(recipeIndex));
+            }
+        }
+        return Collections.unmodifiableList(assignment);
+    }
+
+    private boolean placeSingleIngredientIntoSlot(
+        MinecraftClient client,
+        AbstractCraftingScreenHandler handler,
+        Slot targetSlot,
+        String itemId
+    ) {
+        if (client.player == null || client.interactionManager == null || targetSlot == null || itemId == null || itemId.isBlank()) {
+            return false;
+        }
+        if (!targetSlot.getStack().isEmpty()) {
+            return isExpectedOutput(targetSlot.getStack(), itemId);
+        }
+        if (!handler.getCursorStack().isEmpty() && !stowCursorStackInPlayerInventory(client, handler)) {
+            return false;
+        }
+
+        Slot sourceSlot = findPlayerInventorySlotWithItem(client, handler, itemId);
+        if (sourceSlot == null) {
+            return false;
+        }
+
+        client.interactionManager.clickSlot(handler.syncId, sourceSlot.id, 0, SlotActionType.PICKUP, client.player);
+        if (!isExpectedOutput(handler.getCursorStack(), itemId)) {
+            if (!handler.getCursorStack().isEmpty()) {
+                stowCursorStackInPlayerInventory(client, handler);
+            }
+            return false;
+        }
+
+        client.interactionManager.clickSlot(handler.syncId, targetSlot.id, 1, SlotActionType.PICKUP, client.player);
+        if (!isExpectedOutput(targetSlot.getStack(), itemId)) {
+            if (!handler.getCursorStack().isEmpty()) {
+                client.interactionManager.clickSlot(handler.syncId, sourceSlot.id, 0, SlotActionType.PICKUP, client.player);
+                if (!handler.getCursorStack().isEmpty()) {
+                    stowCursorStackInPlayerInventory(client, handler);
+                }
+            }
+            return false;
+        }
+
+        if (!handler.getCursorStack().isEmpty()) {
+            client.interactionManager.clickSlot(handler.syncId, sourceSlot.id, 0, SlotActionType.PICKUP, client.player);
+            if (!handler.getCursorStack().isEmpty()) {
+                return stowCursorStackInPlayerInventory(client, handler);
+            }
+        }
+
+        return true;
+    }
+
+    private Slot findPlayerInventorySlotWithItem(
+        MinecraftClient client,
+        AbstractCraftingScreenHandler handler,
+        String itemId
+    ) {
+        if (client.player == null || handler == null || itemId == null || itemId.isBlank()) {
+            return null;
+        }
+
+        Slot bestSlot = null;
+        int bestCount = -1;
+        for (Slot slot : handler.slots) {
+            if (!isMainPlayerInventorySlot(client, slot) || slot.getStack().isEmpty()) {
+                continue;
+            }
+
+            String slotItemId = Registries.ITEM.getId(slot.getStack().getItem()).toString();
+            if (!itemId.equals(slotItemId)) {
+                continue;
+            }
+
+            if (slot.getStack().getCount() > bestCount) {
+                bestCount = slot.getStack().getCount();
+                bestSlot = slot;
+            }
+        }
+        return bestSlot;
+    }
+
+    private boolean isMainPlayerInventorySlot(MinecraftClient client, Slot slot) {
+        return isPlayerInventorySlot(client, slot) && slot.getIndex() >= 0 && slot.getIndex() < 36;
     }
 
     private boolean isKnownItemId(String itemId) {
