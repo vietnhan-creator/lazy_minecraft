@@ -23,4 +23,16 @@ class WorldAckTrackerTest {
         assertFalse(tracker.observeMatch(true, 2));
         assertTrue(tracker.observeMatch(true, 2));
     }
+
+    @Test
+    void observeMatchRequiresFullStableWindowAfterEarlierMismatches() {
+        WorldAckTracker tracker = new WorldAckTracker();
+
+        assertFalse(tracker.observeMatch(false, 4));
+        assertFalse(tracker.observeMatch(false, 4));
+        assertFalse(tracker.observeMatch(true, 4));
+        assertFalse(tracker.observeMatch(true, 4));
+        assertFalse(tracker.observeMatch(true, 4));
+        assertTrue(tracker.observeMatch(true, 4));
+    }
 }

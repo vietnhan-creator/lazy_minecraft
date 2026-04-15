@@ -3,6 +3,7 @@ package dev.nhann.botmanager.runtime.station;
 import baritone.api.pathing.goals.GoalNear;
 import dev.nhann.botmanager.nodes.BlockInteractionHelper;
 import dev.nhann.botmanager.runtime.navigation.NavigationController;
+import dev.nhann.botmanager.runtime.navigation.NavigationCondition;
 import dev.nhann.botmanager.runtime.navigation.NavigationHandle;
 import dev.nhann.botmanager.runtime.navigation.NavigationListener;
 import dev.nhann.botmanager.runtime.navigation.NavigationRequest;
@@ -224,9 +225,32 @@ public final class StationWorkflow {
         }
 
         cleanupTargetPos = target;
+        BlockPos cleanupStandPos = findAdjacentStandPos(client, cleanupTargetPos);
+        if (navigationHandle != null) {
+            EnsureResult navigationResult = ensureNavigation(
+                client,
+                context.owner(),
+                cleanupTargetPos,
+                cleanupStandPos,
+                "Returning to reclaim " + context.stationLabel() + "...",
+                cleanupInvalidationChecker(context, cleanupTargetPos)
+            );
+            if (navigationResult.progress() == EnsureProgress.FAILED) {
+                clearStationSelection();
+                return new CleanupResult(CleanupProgress.FAILED, navigationResult.statusDetail());
+            }
+            if (navigationHandle != null) {
+                phase = Phase.CLEANUP_NAVIGATING;
+                return new CleanupResult(CleanupProgress.PENDING, navigationResult.statusDetail());
+            }
+            if (cleanupTargetPos == null || stationPos == null) {
+                return new CleanupResult(CleanupProgress.PENDING, navigationResult.statusDetail());
+            }
+            cleanupStandPos = findAdjacentStandPos(client, cleanupTargetPos);
+        }
+
         if (!isWithinInteractRange(client, cleanupTargetPos)) {
-            BlockPos standPos = findAdjacentStandPos(client, cleanupTargetPos);
-            if (standPos == null) {
+            if (cleanupStandPos == null) {
                 clearStationSelection();
                 return new CleanupResult(CleanupProgress.COMPLETE, context.stationLabel() + " vanished during cleanup");
             }
@@ -235,8 +259,9 @@ public final class StationWorkflow {
                 client,
                 context.owner(),
                 cleanupTargetPos,
-                standPos,
-                "Returning to reclaim " + context.stationLabel() + "..."
+                cleanupStandPos,
+                "Returning to reclaim " + context.stationLabel() + "...",
+                cleanupInvalidationChecker(context, cleanupTargetPos)
             );
             if (navigationResult.progress() == EnsureProgress.FAILED) {
                 clearStationSelection();
@@ -248,6 +273,23 @@ public final class StationWorkflow {
 
         phase = Phase.CLEANUP_BREAKING;
         if (!BlockInteractionHelper.breakVisibleBlock(client, cleanupTargetPos)) {
+            EnsureResult repositionResult = repositionForInteraction(
+                client,
+                context.owner(),
+                cleanupTargetPos,
+                "Repositioning to reclaim " + context.stationLabel() + "...",
+                cleanupInvalidationChecker(context, cleanupTargetPos)
+            );
+            if (repositionResult != null) {
+                if (repositionResult.progress() == EnsureProgress.FAILED) {
+                    clearStationSelection();
+                    return new CleanupResult(CleanupProgress.FAILED, repositionResult.statusDetail());
+                }
+                if (navigationHandle != null) {
+                    phase = Phase.CLEANUP_NAVIGATING;
+                }
+                return new CleanupResult(CleanupProgress.PENDING, repositionResult.statusDetail());
+            }
             return new CleanupResult(CleanupProgress.PENDING, "Aligning to reclaim " + context.stationLabel() + "...");
         }
 
@@ -267,13 +309,38 @@ public final class StationWorkflow {
     }
 
     private EnsureResult ensureOpenExistingStation(MinecraftClient client, Context context) {
+        stationStandPos = stationStandPos != null ? stationStandPos : findAdjacentStandPos(client, stationPos);
+
+        if (navigationHandle != null) {
+            EnsureResult navigationResult = ensureNavigation(
+                client,
+                context.owner(),
+                stationPos,
+                stationStandPos,
+                "Moving to " + context.stationLabel() + "...",
+                existingStationInvalidationChecker(context, stationPos)
+            );
+            if (navigationResult.progress() == EnsureProgress.FAILED) {
+                clearStationSelection();
+                return navigationResult;
+            }
+            if (navigationHandle != null) {
+                phase = Phase.NAVIGATING_TO_STATION;
+                return navigationResult;
+            }
+            if (stationPos == null || stationStandPos == null) {
+                return navigationResult;
+            }
+        }
+
         if (!isWithinInteractRange(client, stationPos)) {
             EnsureResult navigationResult = ensureNavigation(
                 client,
                 context.owner(),
                 stationPos,
-                stationStandPos != null ? stationStandPos : findAdjacentStandPos(client, stationPos),
-                "Moving to " + context.stationLabel() + "..."
+                stationStandPos,
+                "Moving to " + context.stationLabel() + "...",
+                existingStationInvalidationChecker(context, stationPos)
             );
             if (navigationResult.progress() == EnsureProgress.FAILED) {
                 clearStationSelection();
@@ -299,7 +366,22 @@ public final class StationWorkflow {
                 }
                 openAttempts++;
             } else {
-                stationStandPos = findAdjacentStandPos(client, stationPos);
+                openAttempts++;
+                EnsureResult repositionResult = repositionForInteraction(
+                    client,
+                    context.owner(),
+                    stationPos,
+                    "Repositioning for " + context.stationLabel() + "...",
+                    existingStationInvalidationChecker(context, stationPos)
+                );
+                if (repositionResult != null) {
+                    if (repositionResult.progress() == EnsureProgress.FAILED) {
+                        clearStationSelection();
+                    } else if (navigationHandle != null) {
+                        phase = Phase.NAVIGATING_TO_STATION;
+                    }
+                    return repositionResult;
+                }
                 return new EnsureResult(EnsureProgress.PENDING, "Adjusting for " + context.stationLabel() + "...");
             }
         }
@@ -331,13 +413,36 @@ public final class StationWorkflow {
         placementPos = placementTarget.placePos().toImmutable();
         placementStandPos = placementTarget.standPos().toImmutable();
 
+        if (navigationHandle != null) {
+            EnsureResult navigationResult = ensureNavigation(
+                client,
+                context.owner(),
+                placementPos,
+                placementStandPos,
+                "Moving to a clear spot for " + context.stationLabel() + "...",
+                placementInvalidationChecker(placementPos)
+            );
+            if (navigationResult.progress() == EnsureProgress.FAILED) {
+                clearPlacementTarget();
+                return navigationResult;
+            }
+            if (navigationHandle != null) {
+                phase = Phase.NAVIGATING_TO_PLACEMENT;
+                return navigationResult;
+            }
+            if (placementPos == null || placementStandPos == null) {
+                return navigationResult;
+            }
+        }
+
         if (!isWithinInteractRange(client, placementPos)) {
             EnsureResult navigationResult = ensureNavigation(
                 client,
                 context.owner(),
                 placementPos,
                 placementStandPos,
-                "Moving to a clear spot for " + context.stationLabel() + "..."
+                "Moving to a clear spot for " + context.stationLabel() + "...",
+                placementInvalidationChecker(placementPos)
             );
             if (navigationResult.progress() == EnsureProgress.FAILED) {
                 clearPlacementTarget();
@@ -385,7 +490,8 @@ public final class StationWorkflow {
         Object owner,
         BlockPos targetPos,
         BlockPos standPos,
-        String statusDetail
+        String statusDetail,
+        NavigationCondition invalidationChecker
     ) {
         if (targetPos == null || standPos == null) {
             failureDetail = "No reachable stand position";
@@ -402,7 +508,7 @@ public final class StationWorkflow {
                 .completionChecker(mc -> mc != null
                     && mc.player != null
                     && mc.player.squaredDistanceTo(Vec3d.ofCenter(standPos)) <= 2.25D)
-                .invalidationChecker(mc -> mc == null || mc.world == null || mc.player == null || mc.world.getBlockState(targetPos).isAir())
+                .invalidationChecker(invalidationChecker)
                 .distanceSqProvider(mc -> mc.player.getPos().squaredDistanceTo(Vec3d.ofCenter(standPos)))
                 .build();
             navigationHandle = navigationController.start(request, new StationNavigationListener());
@@ -616,6 +722,32 @@ public final class StationWorkflow {
         return target.toImmutable();
     }
 
+    private NavigationCondition existingStationInvalidationChecker(Context context, BlockPos targetPos) {
+        return mc -> mc == null
+            || mc.world == null
+            || mc.player == null
+            || context == null
+            || targetPos == null
+            || !context.isExistingStationUsable(mc, targetPos);
+    }
+
+    private NavigationCondition placementInvalidationChecker(BlockPos targetPos) {
+        return mc -> mc == null
+            || mc.world == null
+            || mc.player == null
+            || targetPos == null
+            || !isValidPlacementPos(mc, targetPos);
+    }
+
+    private NavigationCondition cleanupInvalidationChecker(Context context, BlockPos targetPos) {
+        return mc -> mc == null
+            || mc.world == null
+            || mc.player == null
+            || context == null
+            || targetPos == null
+            || !mc.world.getBlockState(targetPos).isOf(context.stationBlock());
+    }
+
     private void selectStation(BlockPos stationBlockPos, BlockPos standPos) {
         stationPos = stationBlockPos != null ? stationBlockPos.toImmutable() : null;
         stationStandPos = standPos != null ? standPos.toImmutable() : null;
@@ -667,6 +799,31 @@ public final class StationWorkflow {
         blockedStandPositions.entrySet().removeIf(entry -> entry.getValue() == null || entry.getValue() <= workflowTicks);
     }
 
+    private EnsureResult repositionForInteraction(
+        MinecraftClient client,
+        Object owner,
+        BlockPos targetPos,
+        String statusDetail,
+        NavigationCondition invalidationChecker
+    ) {
+        BlockPos currentStandPos = currentPlayerStandPos(client);
+        blockStandPosition(currentStandPos);
+
+        BlockPos alternateStandPos = findAdjacentStandPos(client, targetPos);
+        if (Objects.equals(stationPos, targetPos)) {
+            stationStandPos = alternateStandPos != null ? alternateStandPos.toImmutable() : null;
+        }
+        if (Objects.equals(placementPos, targetPos)) {
+            placementStandPos = alternateStandPos != null ? alternateStandPos.toImmutable() : null;
+        }
+
+        if (alternateStandPos == null || Objects.equals(alternateStandPos, currentStandPos)) {
+            return null;
+        }
+        phaseTicks = 0;
+        return ensureNavigation(client, owner, targetPos, alternateStandPos, statusDetail, invalidationChecker);
+    }
+
     private void clearBlockedApproachReference(BlockPos targetPos) {
         if (Objects.equals(stationPos, targetPos)) {
             stationStandPos = null;
@@ -677,6 +834,10 @@ public final class StationWorkflow {
         if (Objects.equals(cleanupTargetPos, targetPos)) {
             cleanupTargetPos = null;
         }
+    }
+
+    private BlockPos currentPlayerStandPos(MinecraftClient client) {
+        return client != null && client.player != null ? client.player.getBlockPos().toImmutable() : null;
     }
 
     private final class StationNavigationListener implements NavigationListener {

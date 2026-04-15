@@ -448,8 +448,8 @@ final class OfflineVanillaCraftingCatalog {
             outputStack.getCount(),
             ingredients.size() > 4,
             false,
-            ingredients.size(),
-            1,
+            Math.min(3, ingredients.size()),
+            Math.max(1, (int) Math.ceil(ingredients.size() / 3.0D)),
             ingredients
         );
     }

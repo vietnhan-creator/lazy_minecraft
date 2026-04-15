@@ -1,5 +1,6 @@
 package dev.nhann.botmanager.nodes;
 
+import java.lang.reflect.Field;
 import net.minecraft.client.MinecraftClient;
 import dev.nhann.botmanager.runtime.station.InteractionRangeResolver;
 import net.minecraft.util.Hand;
@@ -11,6 +12,8 @@ import net.minecraft.world.RaycastContext;
 
 public final class BlockInteractionHelper {
     private static final double[] AIM_POINT_OFFSETS = { 0.0D, 0.32D, -0.32D, 0.48D, -0.48D };
+    private static final Field LAST_YAW_FIELD = resolveEntityRotationField("lastYaw", "field_5982");
+    private static final Field LAST_PITCH_FIELD = resolveEntityRotationField("lastPitch", "field_6004");
     private static BlockPos activeBreakingPos;
 
     private BlockInteractionHelper() {
@@ -157,15 +160,43 @@ public final class BlockInteractionHelper {
 
         client.player.setYaw(targetYaw);
         client.player.setPitch(targetPitch);
+        syncPlayerRotationHistory(client, targetYaw, targetPitch);
+    }
 
+    static void syncPlayerRotationHistory(MinecraftClient client, float targetYaw, float targetPitch) {
+        if (client == null || client.player == null) {
+            return;
+        }
+        writeEntityRotationField(LAST_YAW_FIELD, client.player, targetYaw);
+        writeEntityRotationField(LAST_PITCH_FIELD, client.player, targetPitch);
+    }
+
+    private static Field resolveEntityRotationField(String... candidateNames) {
+        if (candidateNames == null) {
+            return null;
+        }
+
+        for (String candidateName : candidateNames) {
+            if (candidateName == null || candidateName.isBlank()) {
+                continue;
+            }
+            try {
+                Field field = net.minecraft.entity.Entity.class.getDeclaredField(candidateName);
+                field.setAccessible(true);
+                return field;
+            } catch (ReflectiveOperationException ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static void writeEntityRotationField(Field field, net.minecraft.entity.Entity entity, float value) {
+        if (field == null || entity == null) {
+            return;
+        }
         try {
-            java.lang.reflect.Field fYaw = net.minecraft.entity.Entity.class.getDeclaredField("prevYaw");
-            java.lang.reflect.Field fPitch = net.minecraft.entity.Entity.class.getDeclaredField("prevPitch");
-            fYaw.setAccessible(true);
-            fPitch.setAccessible(true);
-            fYaw.setFloat(client.player, targetYaw);
-            fPitch.setFloat(client.player, targetPitch);
-        } catch (Exception ignored) {
+            field.setFloat(entity, value);
+        } catch (IllegalAccessException ignored) {
         }
     }
 

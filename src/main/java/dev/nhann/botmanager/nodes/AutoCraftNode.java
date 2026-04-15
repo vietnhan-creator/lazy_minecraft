@@ -1173,7 +1173,12 @@ public class AutoCraftNode extends AbstractPipelineNode {
 
         int gridWidth = inputSlots.size() == 4 ? 2 : 3;
         int gridHeight = inputSlots.size() == 4 ? 2 : 3;
-        if (candidate.manualRecipe().width() > gridWidth || candidate.manualRecipe().height() > gridHeight) {
+        if (candidate.manualRecipe().shaped()) {
+            if (candidate.manualRecipe().width() > gridWidth || candidate.manualRecipe().height() > gridHeight) {
+                handleActiveCraftUnavailable(client, "Recipe does not fit the available crafting grid for " + candidate.displayName());
+                return false;
+            }
+        } else if (countManualIngredients(candidate.manualRecipe()) > inputSlots.size()) {
             handleActiveCraftUnavailable(client, "Recipe does not fit the available crafting grid for " + candidate.displayName());
             return false;
         }
@@ -1329,6 +1334,20 @@ public class AutoCraftNode extends AbstractPipelineNode {
             }
         }
         return Collections.unmodifiableList(assignment);
+    }
+
+    private int countManualIngredients(OfflineVanillaCraftingCatalog.ManualRecipe recipe) {
+        if (recipe == null || recipe.ingredients() == null) {
+            return 0;
+        }
+
+        int count = 0;
+        for (OfflineVanillaCraftingCatalog.ManualIngredient ingredient : recipe.ingredients()) {
+            if (ingredient != null && !ingredient.acceptedItemIds().isEmpty()) {
+                count++;
+            }
+        }
+        return count;
     }
 
     private boolean placeSingleIngredientIntoSlot(

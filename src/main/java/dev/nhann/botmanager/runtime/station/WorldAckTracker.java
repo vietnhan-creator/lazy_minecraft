@@ -44,6 +44,7 @@ public final class WorldAckTracker {
         } else {
             matchingTicks = 0;
         }
-        return observedTicks >= Math.max(1, requiredObservedTicks) && matchingTicks >= 2;
+        return observedTicks >= Math.max(1, requiredObservedTicks)
+            && matchingTicks >= Math.max(1, requiredObservedTicks);
     }
 }

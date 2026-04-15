@@ -827,19 +827,7 @@ public class AutoMineNode extends AbstractPipelineNode {
 
         client.player.setYaw(targetYaw);
         client.player.setPitch(targetPitch);
-
-        // Keep previous rotation aligned so the client doesn't render or send
-        // "breaking without looking" frames between ticks.
-        try {
-            java.lang.reflect.Field fYaw = net.minecraft.entity.Entity.class.getDeclaredField("prevYaw");
-            java.lang.reflect.Field fPitch = net.minecraft.entity.Entity.class.getDeclaredField("prevPitch");
-            fYaw.setAccessible(true);
-            fPitch.setAccessible(true);
-            fYaw.setFloat(client.player, targetYaw);
-            fPitch.setFloat(client.player, targetPitch);
-        } catch (Exception ignored) {
-            // setYaw/setPitch still update the server-facing look packets.
-        }
+        BlockInteractionHelper.syncPlayerRotationHistory(client, targetYaw, targetPitch);
     }
 
     private boolean isInventoryFull(MinecraftClient client) {
