@@ -4,7 +4,9 @@ import dev.nhann.botmanager.chest.ChestRegistry;
 import dev.nhann.botmanager.config.ConfigManager;
 import dev.nhann.botmanager.gui.ClickGuiScreen;
 import dev.nhann.botmanager.gui.hud.HudOverlay;
+import dev.nhann.botmanager.nodes.CraftingUtils;
 import dev.nhann.botmanager.nodes.NodeRegistry;
+import dev.nhann.botmanager.nodes.SmeltingUtils;
 import dev.nhann.botmanager.orchestrator.AutoEatManager;
 import dev.nhann.botmanager.orchestrator.InputLockManager;
 import dev.nhann.botmanager.orchestrator.Orchestrator;
@@ -77,6 +79,14 @@ public final class BotManagerMod implements ClientModInitializer {
         settings.allowDownward.value = true;
         settings.allowVines.value = true;
         settings.allowBreak.value = true;
+        settings.freeLook.value = false;
+        settings.blockFreeLook.value = false;
+        settings.smoothLook.value = true;
+        settings.smoothLookTicks.value = 6;
+        settings.remainWithExistingLookDirection.value = false;
+        settings.antiCheatCompatibility.value = true;
+        settings.walkWhileBreaking.value = false;
+        settings.legitMine.value = true;
         settings.acceptableThrowawayItems.value.addAll(Arrays.asList(
             Items.DIRT, Items.COBBLESTONE, Items.NETHERRACK, Items.ANDESITE, Items.DIORITE, Items.GRANITE,
             Items.OAK_PLANKS, Items.BIRCH_PLANKS, Items.SPRUCE_PLANKS, Items.JUNGLE_PLANKS,
@@ -115,6 +125,8 @@ public final class BotManagerMod implements ClientModInitializer {
             ORCHESTRATOR.stop(client);
             INPUT_LOCK_MANAGER.clear();
             ChestRegistry.clearSessionState();
+            CraftingUtils.invalidateCatalogCache();
+            SmeltingUtils.invalidateCatalogCache();
             if (client.options != null) {
                 client.options.useKey.setPressed(false);
                 client.options.attackKey.setPressed(false);

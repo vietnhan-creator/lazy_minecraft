@@ -40,26 +40,28 @@ public final class InputLockManager {
      */
     public boolean tryAcquire(Object owner, Priority priority) {
         if (owner == null) return false;
-        
-        LockSession existing = currentLock.get();
-        if (existing != null) {
-            // If already owned by requestor, allow it and reset TTL
-            if (existing.owner == owner) {
-                existing.priority = priority; // Allow priority upgrades
-                existing.remainingTicks = DEFAULT_TTL;
+
+        while (true) {
+            LockSession existing = currentLock.get();
+            if (existing != null) {
+                // If already owned by requestor, allow it and reset TTL
+                if (existing.owner == owner) {
+                    existing.priority = priority; // Allow priority upgrades
+                    existing.remainingTicks = DEFAULT_TTL;
+                    return true;
+                }
+
+                // Equal-priority owners should not thrash the lock every tick.
+                if (existing.priority.level >= priority.level) {
+                    return false;
+                }
+            }
+
+            LockSession newSession = new LockSession(owner, priority, DEFAULT_TTL);
+            if (currentLock.compareAndSet(existing, newSession)) {
                 return true;
             }
-            
-            // If existing lock has higher priority, deny request
-            if (existing.priority.level > priority.level) {
-                return false;
-            }
         }
-
-        // Steal lock if lower priority or capture if empty
-        LockSession newSession = new LockSession(owner, priority, DEFAULT_TTL);
-        currentLock.set(newSession);
-        return true;
     }
 
     /**

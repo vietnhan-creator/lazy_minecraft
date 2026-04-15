@@ -52,19 +52,23 @@ public class SmeltableItemPickerScreen extends Screen {
             if (client == null || client.world == null || client.player == null) {
                 return;
             }
-            for (SmeltingUtils.ProcessableInput input : SmeltingUtils.getProcessableInputs(client, stationMode)) {
-                if (input.previewStack().isEmpty()) {
-                    continue;
+            try {
+                for (SmeltingUtils.ProcessableInput input : SmeltingUtils.getProcessableInputs(client, stationMode)) {
+                    if (input.previewStack().isEmpty()) {
+                        continue;
+                    }
+                    allEntries.add(new ItemEntry(
+                        input.inputId(),
+                        input.previewStack().copy(),
+                        input.displayName(),
+                        input.outputDisplayName(),
+                        input.compatibleStations()
+                    ));
                 }
-                allEntries.add(new ItemEntry(
-                    input.inputId(),
-                    input.previewStack().copy(),
-                    input.displayName(),
-                    input.outputDisplayName(),
-                    input.compatibleStations()
-                ));
+                allEntries.sort((a, b) -> a.displayName.compareToIgnoreCase(b.displayName));
+            } catch (RuntimeException ignored) {
+                allEntries.clear();
             }
-            allEntries.sort((a, b) -> a.displayName.compareToIgnoreCase(b.displayName));
         }
         updateFilter();
     }

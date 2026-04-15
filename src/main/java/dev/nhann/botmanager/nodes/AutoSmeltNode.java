@@ -289,7 +289,7 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             stopWithStatus(client, NodeStatus.FAILURE, "No items selected for smelting", "No smelt targets");
             return;
         }
-        setTimeoutTicks(estimateTimeoutTicks());
+        setTimeoutTicks(estimateTimeoutTicks(client));
         internalState = State.PREPARING_TARGET;
         setStatus(NodeStatus.RUNNING, "Preparing Auto Smelt...");
     }
@@ -834,8 +834,10 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         BaritoneAPI.getProvider().getPrimaryBaritone().getCustomGoalProcess().setGoalAndPath(new GoalNear(cleanupPos, 2));
         double distSq = client.player.getPos().squaredDistanceTo(Vec3d.ofCenter(cleanupPos));
         if (distSq < 16.0) {
-            client.interactionManager.updateBlockBreakingProgress(cleanupPos, Direction.UP);
-            client.player.swingHand(Hand.MAIN_HAND);
+            if (!BlockInteractionHelper.breakVisibleBlock(client, cleanupPos)) {
+                setStatus(NodeStatus.RUNNING, "Aligning to reclaim placed workstation...");
+                return;
+            }
             if (client.world.getBlockState(cleanupPos).isAir()) {
                 clearPlacedStationState();
                 stationPos = null;
@@ -1466,11 +1468,15 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         BaritoneAPI.getProvider().getPrimaryBaritone().getPathingBehavior().cancelEverything();
     }
 
-    private int estimateTimeoutTicks() {
+    private int estimateTimeoutTicks(MinecraftClient client) {
         int totalAmount = 0;
         for (SmeltTarget target : targets) {
             if (target != null) {
-                totalAmount += normalizeAmount(target.getAmount());
+                if ((target.getMode() != null ? target.getMode() : SmeltGoalMode.EXACT_AMOUNT) == SmeltGoalMode.ALL_MATCHING_INPUT) {
+                    totalAmount += Math.max(1, countInventoryItem(client, target.getItemId()));
+                } else {
+                    totalAmount += normalizeAmount(target.getAmount());
+                }
             }
         }
         return Math.min(72000, Math.max(6000, 1200 + totalAmount * 240));

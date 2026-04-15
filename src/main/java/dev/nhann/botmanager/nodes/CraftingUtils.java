@@ -41,6 +41,7 @@ import net.minecraft.resource.featuretoggle.FeatureSet;
 import net.minecraft.world.World;
 
 public final class CraftingUtils {
+    private static final long CATALOG_CACHE_TTL_TICKS = 20L;
     private static final ContextType EMPTY_CONTEXT_TYPE = new ContextType.Builder().build();
     private static final ContextParameterMap EMPTY_CONTEXT = new ContextParameterMap.Builder().build(EMPTY_CONTEXT_TYPE);
     private static final Set<RecipeBookCategory> CRAFTING_CATEGORIES = Set.of(
@@ -49,8 +50,15 @@ public final class CraftingUtils {
         RecipeBookCategories.CRAFTING_MISC,
         RecipeBookCategories.CRAFTING_REDSTONE
     );
+    private static CachedRecipeBookCatalog cachedCatalog;
 
     private CraftingUtils() {
+    }
+
+    public enum RecipeSource {
+        INTEGRATED_MANAGER,
+        CLIENT_MANAGER,
+        RECIPE_BOOK
     }
 
     public record CraftingRecipeCandidate(
@@ -61,7 +69,8 @@ public final class CraftingUtils {
         ItemStack previewStack,
         boolean requiresCraftingTable,
         String recipeKey,
-        boolean availableInRecipeBook
+        boolean availableInRecipeBook,
+        RecipeSource source
     ) {
     }
 
@@ -73,11 +82,15 @@ public final class CraftingUtils {
 
     private record RecipeBookCatalog(
         Map<String, List<CraftingRecipeCandidate>> recipesByOutput,
-        List<CraftableOutput> outputs
+        List<CraftableOutput> outputs,
+        Set<Integer> recipeBookIds
     ) {
         private static RecipeBookCatalog empty() {
-            return new RecipeBookCatalog(Map.of(), List.of());
+            return new RecipeBookCatalog(Map.of(), List.of(), Set.of());
         }
+    }
+
+    private record CachedRecipeBookCatalog(String sessionKey, long builtAtTick, RecipeBookCatalog catalog) {
     }
 
     public static List<CraftingRecipeCandidate> getRecipesForItem(MinecraftClient client, String outputId) {
@@ -96,6 +109,10 @@ public final class CraftingUtils {
 
     public static List<CraftableOutput> getCraftableOutputs(MinecraftClient client) {
         return buildCatalog(client).outputs();
+    }
+
+    public static void invalidateCatalogCache() {
+        cachedCatalog = null;
     }
 
     public static Set<Item> getCraftableItems(World world) {
@@ -124,6 +141,9 @@ public final class CraftingUtils {
         if (candidate == null) {
             return false;
         }
+        if (candidate.source() == RecipeSource.CLIENT_MANAGER) {
+            return true;
+        }
         if (candidate.availableInRecipeBook()) {
             return true;
         }
@@ -131,7 +151,10 @@ public final class CraftingUtils {
     }
 
     public static boolean requestIntegratedRecipeUnlock(MinecraftClient client, CraftingRecipeCandidate candidate) {
-        if (candidate == null || candidate.recipeKey() == null || candidate.recipeKey().isBlank()) {
+        if (candidate == null
+            || candidate.source() != RecipeSource.INTEGRATED_MANAGER
+            || candidate.recipeKey() == null
+            || candidate.recipeKey().isBlank()) {
             return false;
         }
         if (client == null || client.player == null) {
@@ -163,6 +186,7 @@ public final class CraftingUtils {
                 serverPlayer.unlockRecipes(List.of(recipeEntry.get()));
             }
         });
+        invalidateCatalogCache();
         return true;
     }
 
@@ -184,6 +208,15 @@ public final class CraftingUtils {
             return RecipeBookCatalog.empty();
         }
 
+        String sessionKey = buildCatalogSessionKey(client);
+        long worldTime = client.world != null ? client.world.getTime() : 0L;
+        CachedRecipeBookCatalog cached = cachedCatalog;
+        if (cached != null
+            && cached.sessionKey().equals(sessionKey)
+            && worldTime - cached.builtAtTick() <= CATALOG_CACHE_TTL_TICKS) {
+            return cached.catalog();
+        }
+
         ClientRecipeBook recipeBook = client.player.getRecipeBook();
         recipeBook.refresh();
         ContextParameterMap context = createContext(client);
@@ -194,11 +227,17 @@ public final class CraftingUtils {
         Set<Integer> seenRecipeIds = new HashSet<>();
 
         if (populateIntegratedServerRecipes(client, context, recipeBookIds, recipesByOutput, outputs, seenRecipeIds)) {
-            return freezeCatalog(recipesByOutput, outputs);
+            populateRecipeBookRecipes(client, context, recipesByOutput, outputs, seenRecipeIds);
+            RecipeBookCatalog catalog = freezeCatalog(recipesByOutput, outputs, recipeBookIds);
+            cachedCatalog = new CachedRecipeBookCatalog(sessionKey, worldTime, catalog);
+            return catalog;
         }
 
+        populateClientManagerRecipes(client, context, recipeBookIds, recipesByOutput, outputs, seenRecipeIds);
         populateRecipeBookRecipes(client, context, recipesByOutput, outputs, seenRecipeIds);
-        return freezeCatalog(recipesByOutput, outputs);
+        RecipeBookCatalog catalog = freezeCatalog(recipesByOutput, outputs, recipeBookIds);
+        cachedCatalog = new CachedRecipeBookCatalog(sessionKey, worldTime, catalog);
+        return catalog;
     }
 
     private static void populateRecipeBookRecipes(
@@ -212,7 +251,7 @@ public final class CraftingUtils {
         for (RecipeResultCollection collection : recipeBook.getOrderedResults()) {
             for (RecipeDisplayEntry entry : collection.getAllRecipes()) {
                 addCandidate(
-                    toCandidate(entry, context, getEnabledFeatures(client), null, true),
+                    toCandidate(entry, context, getEnabledFeatures(client), null, true, RecipeSource.RECIPE_BOOK),
                     recipesByOutput,
                     outputs,
                     seenRecipeIds
@@ -244,7 +283,14 @@ public final class CraftingUtils {
             server.getRecipeManager().forEachRecipeDisplay(
                 recipeEntry.id(),
                 entry -> addCandidate(
-                    toCandidate(entry, context, enabledFeatures, recipeKey, recipeBookIds.contains(entry.id().index())),
+                    toCandidate(
+                        entry,
+                        context,
+                        enabledFeatures,
+                        recipeKey,
+                        recipeBookIds.contains(entry.id().index()),
+                        RecipeSource.INTEGRATED_MANAGER
+                    ),
                     recipesByOutput,
                     outputs,
                     seenRecipeIds
@@ -254,15 +300,62 @@ public final class CraftingUtils {
         return true;
     }
 
+    private static boolean populateClientManagerRecipes(
+        MinecraftClient client,
+        ContextParameterMap context,
+        Set<Integer> recipeBookIds,
+        Map<String, List<CraftingRecipeCandidate>> recipesByOutput,
+        Map<String, CraftableOutput> outputs,
+        Set<Integer> seenRecipeIds
+    ) {
+        Object clientRecipeManager = RecipeIntrospectionHelper.getClientRecipeManager(client);
+        if (clientRecipeManager == null) {
+            return false;
+        }
+
+        FeatureSet enabledFeatures = getEnabledFeatures(client);
+        boolean populatedAny = false;
+        for (Object rawEntry : RecipeIntrospectionHelper.getAllRecipesFromManager(clientRecipeManager)) {
+            if (!(rawEntry instanceof RecipeEntry<?> recipeEntry)) {
+                continue;
+            }
+            if (!(recipeEntry.value() instanceof CraftingRecipe)) {
+                continue;
+            }
+
+            String recipeKey = recipeEntry.id().getValue().toString();
+            boolean displayed = RecipeIntrospectionHelper.forEachRecipeDisplay(
+                clientRecipeManager,
+                recipeEntry.id(),
+                entry -> addCandidate(
+                    toCandidate(
+                        entry,
+                        context,
+                        enabledFeatures,
+                        recipeKey,
+                        recipeBookIds.contains(entry.id().index()),
+                        RecipeSource.CLIENT_MANAGER
+                    ),
+                    recipesByOutput,
+                    outputs,
+                    seenRecipeIds
+                )
+            );
+            populatedAny |= displayed;
+        }
+        return populatedAny;
+    }
+
     private static RecipeBookCatalog freezeCatalog(
         Map<String, List<CraftingRecipeCandidate>> recipesByOutput,
-        Map<String, CraftableOutput> outputs
+        Map<String, CraftableOutput> outputs,
+        Set<Integer> recipeBookIds
     ) {
         Map<String, List<CraftingRecipeCandidate>> immutableRecipes = new LinkedHashMap<>();
         for (Map.Entry<String, List<CraftingRecipeCandidate>> entry : recipesByOutput.entrySet()) {
             immutableRecipes.put(entry.getKey(), List.copyOf(entry.getValue()));
         }
-        return new RecipeBookCatalog(Map.copyOf(immutableRecipes), List.copyOf(outputs.values()));
+        return new RecipeBookCatalog(Map.copyOf(immutableRecipes), List.copyOf(outputs.values()), Set.copyOf(recipeBookIds));
     }
 
     private static void addCandidate(
@@ -290,7 +383,8 @@ public final class CraftingUtils {
         ContextParameterMap context,
         FeatureSet enabledFeatures,
         String recipeKey,
-        boolean availableInRecipeBook
+        boolean availableInRecipeBook,
+        RecipeSource source
     ) {
         if (entry == null) {
             return null;
@@ -328,7 +422,8 @@ public final class CraftingUtils {
             output.copy(),
             requiresCraftingTable(display),
             recipeKey,
-            availableInRecipeBook
+            availableInRecipeBook,
+            source
         );
     }
 
@@ -450,7 +545,14 @@ public final class CraftingUtils {
         ClientRecipeBook recipeBook = client.player.getRecipeBook();
         for (RecipeResultCollection collection : recipeBook.getOrderedResults()) {
             for (RecipeDisplayEntry entry : collection.getAllRecipes()) {
-                CraftingRecipeCandidate candidate = toCandidate(entry, context, getEnabledFeatures(client), null, true);
+                CraftingRecipeCandidate candidate = toCandidate(
+                    entry,
+                    context,
+                    getEnabledFeatures(client),
+                    null,
+                    true,
+                    RecipeSource.RECIPE_BOOK
+                );
                 if (candidate != null) {
                     recipeIds.add(candidate.recipeId().index());
                 }
@@ -463,19 +565,23 @@ public final class CraftingUtils {
         if (client == null || client.player == null || recipeId == null) {
             return false;
         }
+        return buildCatalog(client).recipeBookIds().contains(recipeId.index());
+    }
 
-        ContextParameterMap context = createContext(client);
-        ClientRecipeBook recipeBook = client.player.getRecipeBook();
-        recipeBook.refresh();
-        for (RecipeResultCollection collection : recipeBook.getOrderedResults()) {
-            for (RecipeDisplayEntry entry : collection.getAllRecipes()) {
-                CraftingRecipeCandidate candidate = toCandidate(entry, context, getEnabledFeatures(client), null, true);
-                if (candidate != null && candidate.recipeId().index() == recipeId.index()) {
-                    return true;
-                }
-            }
+    private static String buildCatalogSessionKey(MinecraftClient client) {
+        if (client == null) {
+            return "no-client";
         }
-        return false;
+        if (client.getServer() != null && !client.getServer().isRemote()) {
+            return "singleplayer:" + client.getServer().getSaveProperties().getLevelName();
+        }
+        if (client.getCurrentServerEntry() != null && client.getCurrentServerEntry().address != null) {
+            return "multiplayer:" + client.getCurrentServerEntry().address;
+        }
+        if (client.world != null) {
+            return "world:" + client.world.getRegistryKey().getValue();
+        }
+        return "unknown-session";
     }
 
     private static FeatureSet getEnabledFeatures(MinecraftClient client) {

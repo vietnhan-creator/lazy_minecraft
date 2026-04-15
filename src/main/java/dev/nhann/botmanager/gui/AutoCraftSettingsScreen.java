@@ -23,7 +23,7 @@ public class AutoCraftSettingsScreen extends Screen {
     private static final int GRID_COLUMNS = 3;
     private static final int GRID_CELL_SIZE = 42;
     private static final int GRID_GAP = 10;
-    private static final int GRID_TOP_PADDING = 44;
+    private static final int GRID_TOP_PADDING = 52;
     private static final int GRID_BOTTOM_PADDING = 24;
     private static final int TARGET_CARD_HEIGHT = 150;
     private static final int BEHAVIOR_CARD_HEIGHT = 66;
@@ -95,13 +95,13 @@ public class AutoCraftSettingsScreen extends Screen {
         GuiRenderer.drawOutline(context, panel.x(), panel.y(), panel.width(), panel.height(), GuiColors.ACCENT);
 
         context.drawCenteredTextWithShadow(textRenderer, "Auto Craft Setup", panel.x() + panel.width() / 2, panel.y() + 10, GuiColors.ACCENT);
-        context.drawText(
-            textRenderer,
+        drawWrappedText(
+            context,
             "Select targets on the left, then tune the active target here.",
             panel.x() + 16,
             panel.y() + 26,
-            GuiColors.TEXT_MUTED,
-            false
+            panel.width() - 32,
+            GuiColors.TEXT_MUTED
         );
 
         renderGridCard(context, gridCard, mouseX, mouseY);
@@ -114,7 +114,14 @@ public class AutoCraftSettingsScreen extends Screen {
 
     private void renderGridCard(DrawContext context, Rect rect, int mouseX, int mouseY) {
         drawCard(context, rect, "Targets");
-        context.drawText(textRenderer, "Click a target to edit. Use + to add more.", rect.x() + 10, rect.y() + 28, GuiColors.TEXT_MUTED, false);
+        drawWrappedText(
+            context,
+            "Click a target to edit. Use + to add more.",
+            rect.x() + 10,
+            rect.y() + 28,
+            rect.width() - 24,
+            GuiColors.TEXT_MUTED
+        );
 
         int gridX = rect.x() + 10;
         int gridY = rect.y() + GRID_TOP_PADDING;
@@ -140,6 +147,8 @@ public class AutoCraftSettingsScreen extends Screen {
             Rect slotRect = new Rect(slotX, slotY, GRID_CELL_SIZE, GRID_CELL_SIZE);
             boolean hovered = slotRect.contains(mouseX, mouseY);
             boolean selected = index == selectedTargetIndex && index < node.getTargets().size();
+            int itemRenderY = slotY + (GRID_CELL_SIZE - 16) / 2;
+            int textRenderY = slotY + (GRID_CELL_SIZE - textRenderer.fontHeight) / 2;
 
             int fillColor = selected ? 0x1E21452F : hovered ? 0x44141414 : 0x28000000;
             int outlineColor = selected ? GuiColors.ACCENT : hovered ? 0x88FFFFFF : 0x22FFFFFF;
@@ -151,9 +160,9 @@ public class AutoCraftSettingsScreen extends Screen {
                 CraftTarget target = node.getTargets().get(index);
                 ItemStack previewStack = createPreviewStack(target.getItemId());
                 if (!previewStack.isEmpty()) {
-                    context.drawItem(previewStack, slotX + (GRID_CELL_SIZE - 16) / 2, slotY + 8);
+                    context.drawItem(previewStack, slotX + (GRID_CELL_SIZE - 16) / 2, itemRenderY);
                 } else {
-                    context.drawCenteredTextWithShadow(textRenderer, "?", slotX + GRID_CELL_SIZE / 2, slotY + 10, GuiColors.ERROR);
+                    context.drawCenteredTextWithShadow(textRenderer, "?", slotX + GRID_CELL_SIZE / 2, textRenderY, GuiColors.ERROR);
                 }
 
                 Rect badgeRect = getSlotBadgeRect(slotX, slotY, targetBadgeLabel(target));
@@ -175,7 +184,7 @@ public class AutoCraftSettingsScreen extends Screen {
                     );
                 }
             } else {
-                context.drawCenteredTextWithShadow(textRenderer, "+", slotX + GRID_CELL_SIZE / 2, slotY + 12, hovered ? GuiColors.ACCENT : GuiColors.TEXT_MUTED);
+                context.drawCenteredTextWithShadow(textRenderer, "+", slotX + GRID_CELL_SIZE / 2, textRenderY, hovered ? GuiColors.ACCENT : GuiColors.TEXT_MUTED);
                 if (hovered) {
                     context.drawTooltip(textRenderer, List.of(Text.literal("Add craft target")), mouseX, mouseY);
                 }

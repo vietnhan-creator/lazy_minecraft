@@ -10,7 +10,7 @@ import java.util.*;
 import java.util.function.Consumer;
 
 /**
- * Item picker backed by the synced client recipe book.
+ * Item picker backed by the available client recipe sources.
  */
 public class ItemPickerScreen extends Screen {
     private static final int PICKER_WIDTH = 220;

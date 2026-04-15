@@ -334,7 +334,12 @@ public final class ChestRegistry {
 
         for (int x = -chunkRadius; x <= chunkRadius; x++) {
             for (int z = -chunkRadius; z <= chunkRadius; z++) {
-                net.minecraft.world.chunk.WorldChunk chunk = client.world.getChunk(centerCX + x, centerCZ + z);
+                int chunkX = centerCX + x;
+                int chunkZ = centerCZ + z;
+                if (!client.world.isChunkLoaded(chunkX, chunkZ)) {
+                    continue;
+                }
+                net.minecraft.world.chunk.WorldChunk chunk = client.world.getChunk(chunkX, chunkZ);
                 if (chunk != null) {
                     for (BlockEntity be : chunk.getBlockEntities().values()) {
                         if (be.getPos().getSquaredDistance(origin) <= radius * radius) {

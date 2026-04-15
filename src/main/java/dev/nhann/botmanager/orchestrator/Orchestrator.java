@@ -92,9 +92,7 @@ public final class Orchestrator {
     }
 
     public void stop(MinecraftClient client) {
-        if (currentNode != null) {
-            currentNode.onStop(client);
-        }
+        safeStopCurrentNode(client, "manual stop");
         state = State.IDLE;
         currentNode = null;
         currentIndex = -1;
@@ -206,13 +204,10 @@ public final class Orchestrator {
 
     private void advance(MinecraftClient client) {
         if (currentNode != null) {
-            try {
-                currentNode.onStop(client);
-            } catch (RuntimeException exception) {
-                handleNodeException(client, "stop", exception);
+            if (!safeStopCurrentNode(client, "advance")) {
                 return;
             }
-            
+
             // Check if we just finished an END node
             if (currentNode.getRole() == NodeRole.END) {
                 state = State.IDLE;
@@ -249,13 +244,8 @@ public final class Orchestrator {
         String detail = currentNode != null ? currentNode.getStatusDetail() : "Unknown failure";
         log("Node failed: " + detail);
 
-        if (currentNode != null) {
-            try {
-                currentNode.onStop(client);
-            } catch (RuntimeException exception) {
-                handleNodeException(client, "stop", exception);
-                return;
-            }
+        if (!safeStopCurrentNode(client, "failure")) {
+            return;
         }
         state = State.IDLE;
         currentNode = null;
@@ -280,6 +270,19 @@ public final class Orchestrator {
         currentIndex = -1;
         nodeTicks = 0;
         log("Node crashed during " + phase + ": " + nodeName);
+    }
+
+    private boolean safeStopCurrentNode(MinecraftClient client, String reason) {
+        if (currentNode == null) {
+            return true;
+        }
+        try {
+            currentNode.onStop(client);
+            return true;
+        } catch (RuntimeException exception) {
+            handleNodeException(client, "stop (" + reason + ")", exception);
+            return false;
+        }
     }
 
     private void log(String message) {

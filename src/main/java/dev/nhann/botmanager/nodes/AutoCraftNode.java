@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.Set;
 import net.minecraft.block.Blocks;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.ingame.InventoryScreen;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
@@ -39,6 +40,7 @@ public class AutoCraftNode extends AbstractPipelineNode {
     private static final String CRAFTING_TABLE_ID = "minecraft:crafting_table";
     private static final int TABLE_SEARCH_RADIUS = 20;
     private static final int OUTPUT_WAIT_TICKS = 12;
+    private static final int CRAFT_SYNC_GRACE_TICKS = 4;
     private static final int TABLE_OPEN_RETRY_TICKS = 10;
     private static final int MAX_TABLE_OPEN_ATTEMPTS = 6;
     private static final int MAX_DEPENDENCY_DEPTH = 4;
@@ -64,6 +66,11 @@ public class AutoCraftNode extends AbstractPipelineNode {
     private enum CraftPurpose {
         TARGET,
         PREREQUISITE_TABLE
+    }
+
+    private enum PrerequisiteReason {
+        TARGET_MATERIALS,
+        CRAFTING_TABLE
     }
 
     public enum CraftGoalMode {
@@ -164,6 +171,7 @@ public class AutoCraftNode extends AbstractPipelineNode {
     private CraftingUtils.CraftingRecipeCandidate tablePrerequisiteCandidate = null;
     private AutoCraftNode prerequisiteCrafter = null;
     private String prerequisiteSummary = "";
+    private PrerequisiteReason prerequisiteReason = PrerequisiteReason.TARGET_MATERIALS;
     private int dependencyDepth = 0;
 
     private BlockPos tablePos = null;
@@ -336,7 +344,7 @@ public class AutoCraftNode extends AbstractPipelineNode {
 
         currentCandidates = CraftingUtils.getRecipesForItem(client, itemId);
         if (currentCandidates.isEmpty()) {
-            handleTargetUnavailable(client, "No synced crafting recipe for " + describeItem(itemId));
+            handleTargetUnavailable(client, "No known crafting recipe for " + describeItem(itemId));
             return;
         }
 
@@ -356,6 +364,12 @@ public class AutoCraftNode extends AbstractPipelineNode {
         if (currentCandidate == null || !currentCandidate.requiresCraftingTable()) {
             internalState = State.CLICKING_RECIPE;
             stateTicks = 0;
+            return;
+        }
+
+        if (client.currentScreen instanceof InventoryScreen) {
+            closeCraftingScreenIfOpen(client);
+            setStatus(NodeStatus.RUNNING, "Closing inventory before using Crafting Table...");
             return;
         }
 
@@ -581,10 +595,15 @@ public class AutoCraftNode extends AbstractPipelineNode {
                 stateTicks = 0;
                 return;
             }
-        } else if (!(client.player.currentScreenHandler instanceof PlayerScreenHandler)) {
-            client.player.closeHandledScreen();
-            setStatus(NodeStatus.RUNNING, "Returning to inventory crafting...");
-            return;
+        } else {
+            if (!ensureInventoryCraftingScreen(client)) {
+                return;
+            }
+            if (!(client.player.currentScreenHandler instanceof PlayerScreenHandler)) {
+                client.player.closeHandledScreen();
+                setStatus(NodeStatus.RUNNING, "Returning to inventory crafting...");
+                return;
+            }
         }
 
         if (!CraftingUtils.isRecipeReady(client, candidate)
@@ -594,6 +613,10 @@ public class AutoCraftNode extends AbstractPipelineNode {
         }
 
         if (!CraftingUtils.canCraft(client.player, candidate)) {
+            if (stateTicks <= CRAFT_SYNC_GRACE_TICKS) {
+                setStatus(NodeStatus.RUNNING, "Waiting for inventory sync...");
+                return;
+            }
             if (handleExhaustedTarget(client, "Finished crafting all possible " + describeItem(getCurrentTargetItemId()))) {
                 return;
             }
@@ -648,6 +671,14 @@ public class AutoCraftNode extends AbstractPipelineNode {
             return;
         }
 
+        if (candidate.source() == CraftingUtils.RecipeSource.CLIENT_MANAGER && !candidate.availableInRecipeBook()) {
+            handleActiveCraftUnavailable(
+                client,
+                "Server rejected recipe autofill or recipe is unavailable on this server for " + candidate.displayName()
+            );
+            return;
+        }
+
         handleActiveCraftUnavailable(client, "Recipe did not populate output for " + candidate.displayName());
     }
 
@@ -683,6 +714,7 @@ public class AutoCraftNode extends AbstractPipelineNode {
         }
 
         if (craftPurpose == CraftPurpose.PREREQUISITE_TABLE) {
+            closeCraftingScreenIfOpen(client);
             tablePrerequisiteCandidate = null;
             craftPurpose = CraftPurpose.TARGET;
             internalState = State.SEARCHING_TABLE;
@@ -699,36 +731,9 @@ public class AutoCraftNode extends AbstractPipelineNode {
             return;
         }
 
-        if (CraftingUtils.canCraft(client.player, currentCandidate)) {
-            internalState = State.CLICKING_RECIPE;
-            stateTicks = 0;
-            setStatus(NodeStatus.RUNNING, "Crafting " + currentCandidate.displayName() + "...");
-            return;
-        }
-
-        if (selectCraftableTargetCandidate(client, currentCandidateIndex + 1)) {
-            return;
-        }
-
-        if (tryBeginPrerequisiteCraft(client)) {
-            return;
-        }
-
-        if (isCurrentTargetUntilMaterialsExhausted()) {
-            advanceToNextTarget(client, "Finished crafting all possible " + describeItem(getCurrentTargetItemId()));
-            return;
-        }
-
-        if (stopOnMissing) {
-            stopWithStatus(
-                client,
-                NodeStatus.FAILURE,
-                "Missing materials to continue crafting " + describeItem(getCurrentTargetItemId()),
-                "Missing materials"
-            );
-        } else {
-            advanceToNextTarget(client, "Skipping " + describeItem(getCurrentTargetItemId()) + " due to missing materials");
-        }
+        internalState = State.CLICKING_RECIPE;
+        stateTicks = 0;
+        setStatus(NodeStatus.RUNNING, "Preparing next craft for " + currentCandidate.displayName() + "...");
     }
 
     private void tickCleanup(MinecraftClient client) {
@@ -745,8 +750,10 @@ public class AutoCraftNode extends AbstractPipelineNode {
         BaritoneAPI.getProvider().getPrimaryBaritone().getCustomGoalProcess().setGoalAndPath(new GoalNear(cleanupTablePos, 2));
         double distSq = client.player.getPos().squaredDistanceTo(Vec3d.ofCenter(cleanupTablePos));
         if (distSq < 16.0) {
-            client.interactionManager.updateBlockBreakingProgress(cleanupTablePos, Direction.UP);
-            client.player.swingHand(Hand.MAIN_HAND);
+            if (!BlockInteractionHelper.breakVisibleBlock(client, cleanupTablePos)) {
+                setStatus(NodeStatus.RUNNING, "Aligning to reclaim placed Crafting Table...");
+                return;
+            }
             if (client.world.getBlockState(cleanupTablePos).isAir()) {
                 placedTableByUs = false;
                 placedTablePos = null;
@@ -762,7 +769,7 @@ public class AutoCraftNode extends AbstractPipelineNode {
 
     private void tickCraftingPrerequisite(MinecraftClient client) {
         if (prerequisiteCrafter == null) {
-            internalState = State.PREPARING;
+            internalState = prerequisiteReason == PrerequisiteReason.CRAFTING_TABLE ? State.SEARCHING_TABLE : State.PREPARING;
             stateTicks = 0;
             return;
         }
@@ -782,13 +789,24 @@ public class AutoCraftNode extends AbstractPipelineNode {
         prerequisiteCrafter.onStop(client);
         prerequisiteCrafter = null;
         prerequisiteSummary = "";
+        PrerequisiteReason completedReason = prerequisiteReason;
+        prerequisiteReason = PrerequisiteReason.TARGET_MATERIALS;
         stateTicks = 0;
 
         if (result == NodeStatus.SUCCESS) {
-            internalState = State.PREPARING;
-            setStatus(NodeStatus.RUNNING, "Prerequisite crafted, resuming " + describeItem(getCurrentTargetItemId()));
+            if (completedReason == PrerequisiteReason.CRAFTING_TABLE) {
+                internalState = State.SEARCHING_TABLE;
+                setStatus(NodeStatus.RUNNING, "Crafting Table crafted, preparing placement...");
+            } else {
+                internalState = State.PREPARING;
+                setStatus(NodeStatus.RUNNING, "Prerequisite crafted, resuming " + describeItem(getCurrentTargetItemId()));
+            }
         } else {
-            handleTargetUnavailable(client, "Missing materials to craft prerequisite for " + describeItem(getCurrentTargetItemId()));
+            if (completedReason == PrerequisiteReason.CRAFTING_TABLE) {
+                handleTableRequirementUnavailable(client, "Missing materials to craft prerequisite Crafting Table");
+            } else {
+                handleTargetUnavailable(client, "Missing materials to craft prerequisite for " + describeItem(getCurrentTargetItemId()));
+            }
         }
     }
 
@@ -823,6 +841,36 @@ public class AutoCraftNode extends AbstractPipelineNode {
         prerequisiteSummary = "Crafting prerequisite " + (plan.displayName() == null || plan.displayName().isBlank()
             ? describeItem(plan.itemId())
             : plan.displayName());
+        prerequisiteReason = PrerequisiteReason.TARGET_MATERIALS;
+        dev.nhann.botmanager.BotManagerMod.getInputLockManager().release(this);
+        internalState = State.CRAFTING_PREREQUISITE;
+        stateTicks = 0;
+        setStatus(NodeStatus.RUNNING, prerequisiteSummary + "...");
+        return true;
+    }
+
+    private boolean tryBeginCraftingTablePrerequisiteCraft(MinecraftClient client) {
+        if (client == null || client.player == null || prerequisiteCrafter != null || dependencyDepth >= MAX_DEPENDENCY_DEPTH) {
+            return false;
+        }
+
+        AutoCraftNode crafter = new AutoCraftNode();
+        crafter.addTargetItem(CRAFTING_TABLE_ID);
+        crafter.setTargetCraftCount(0, 1);
+        crafter.setTargetMode(0, CraftGoalMode.EXACT_COUNT);
+        crafter.setStopOnMissing(true);
+        crafter.setRecycleTable(false);
+        crafter.setMaxCraftsEach(1);
+        crafter.setDependencyDepth(dependencyDepth + 1);
+        crafter.onStart(client);
+        if (crafter.getStatus() == NodeStatus.FAILURE) {
+            crafter.onStop(client);
+            return false;
+        }
+
+        prerequisiteCrafter = crafter;
+        prerequisiteSummary = "Crafting prerequisite Crafting Table";
+        prerequisiteReason = PrerequisiteReason.CRAFTING_TABLE;
         dev.nhann.botmanager.BotManagerMod.getInputLockManager().release(this);
         internalState = State.CRAFTING_PREREQUISITE;
         stateTicks = 0;
@@ -999,26 +1047,9 @@ public class AutoCraftNode extends AbstractPipelineNode {
         if (candidates.isEmpty()) {
             return TablePreparationResult.NO_RECIPE;
         }
-
-        for (CraftingUtils.CraftingRecipeCandidate candidate : candidates) {
-            if (!CRAFTING_TABLE_ID.equals(candidate.outputId())) {
-                continue;
-            }
-            if (candidate.requiresCraftingTable()) {
-                continue;
-            }
-            if (!CraftingUtils.canCraft(client.player, candidate)) {
-                continue;
-            }
-
-            tablePrerequisiteCandidate = candidate;
-            craftPurpose = CraftPurpose.PREREQUISITE_TABLE;
-            internalState = State.CLICKING_RECIPE;
-            setStatus(NodeStatus.RUNNING, "Crafting prerequisite Crafting Table...");
-            return TablePreparationResult.STARTED;
-        }
-
-        return TablePreparationResult.MISSING_INGREDIENTS;
+        return tryBeginCraftingTablePrerequisiteCraft(client)
+            ? TablePreparationResult.STARTED
+            : TablePreparationResult.MISSING_INGREDIENTS;
     }
 
     private void handleTargetUnavailable(MinecraftClient client, String detail) {
@@ -1086,6 +1117,7 @@ public class AutoCraftNode extends AbstractPipelineNode {
         currentCandidateIndex = -1;
         craftPurpose = CraftPurpose.TARGET;
         tablePrerequisiteCandidate = null;
+        prerequisiteReason = PrerequisiteReason.TARGET_MATERIALS;
         plannedPlacementPos = null;
         plannedPlacementStandPos = null;
         internalState = State.PREPARING;
@@ -1355,7 +1387,7 @@ public class AutoCraftNode extends AbstractPipelineNode {
             return false;
         }
         if (client.currentScreen != null) {
-            client.player.closeHandledScreen();
+            closeCraftingScreenIfOpen(client);
             setStatus(NodeStatus.RUNNING, "Closing inventory before placing Crafting Table...");
             return false;
         }
@@ -1369,9 +1401,41 @@ public class AutoCraftNode extends AbstractPipelineNode {
     }
 
     private void closeCraftingScreenIfOpen(MinecraftClient client) {
-        if (client.player != null && client.player.currentScreenHandler instanceof CraftingScreenHandler) {
+        if (client == null || client.player == null) {
+            return;
+        }
+
+        if (client.currentScreen instanceof InventoryScreen) {
+            client.player.closeHandledScreen();
+            client.setScreen(null);
+            return;
+        }
+
+        if (client.player.currentScreenHandler instanceof CraftingScreenHandler) {
             client.player.closeHandledScreen();
         }
+        if (client.currentScreen != null) {
+            client.setScreen(null);
+        }
+    }
+
+    private boolean ensureInventoryCraftingScreen(MinecraftClient client) {
+        if (client == null || client.player == null) {
+            return false;
+        }
+        if (client.currentScreen instanceof InventoryScreen) {
+            return true;
+        }
+        if (client.currentScreen != null) {
+            client.player.closeHandledScreen();
+            client.setScreen(null);
+            setStatus(NodeStatus.RUNNING, "Closing screen before inventory crafting...");
+            return false;
+        }
+
+        client.setScreen(new InventoryScreen(client.player));
+        setStatus(NodeStatus.RUNNING, "Opening inventory crafting...");
+        return false;
     }
 
     private boolean isExpectedOutput(ItemStack stack, String expectedItemId) {
@@ -1420,6 +1484,7 @@ public class AutoCraftNode extends AbstractPipelineNode {
             prerequisiteCrafter.onStop(client);
             prerequisiteCrafter = null;
         }
+        prerequisiteReason = PrerequisiteReason.TARGET_MATERIALS;
         plannedPlacementPos = null;
         plannedPlacementStandPos = null;
         BaritoneAPI.getProvider().getPrimaryBaritone().getPathingBehavior().cancelEverything();
@@ -1439,6 +1504,7 @@ public class AutoCraftNode extends AbstractPipelineNode {
         tablePrerequisiteCandidate = null;
         prerequisiteCrafter = null;
         prerequisiteSummary = "";
+        prerequisiteReason = PrerequisiteReason.TARGET_MATERIALS;
         tablePos = null;
         plannedPlacementPos = null;
         plannedPlacementStandPos = null;

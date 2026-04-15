@@ -34,6 +34,7 @@ import net.minecraft.util.context.ContextParameterMap;
 import net.minecraft.util.context.ContextType;
 
 public final class SmeltingUtils {
+    private static final long CATALOG_CACHE_TTL_TICKS = 20L;
     private static final ContextType EMPTY_CONTEXT_TYPE = new ContextType.Builder().build();
     private static final ContextParameterMap EMPTY_CONTEXT = new ContextParameterMap.Builder().build(EMPTY_CONTEXT_TYPE);
     private static final Set<String> AUTO_FUEL_BLOCKED_IDS = Set.of(
@@ -218,6 +219,11 @@ public final class SmeltingUtils {
         }
     }
 
+    private record CachedCatalog(String sessionKey, long builtAtTick, Catalog catalog) {
+    }
+
+    private static CachedCatalog cachedCatalog;
+
     private static final class ProcessableBuilder {
         private final String inputId;
         private final String displayName;
@@ -284,6 +290,10 @@ public final class SmeltingUtils {
 
     public static List<FuelOption> getFuelOptions(MinecraftClient client) {
         return buildCatalog(client).fuels();
+    }
+
+    public static void invalidateCatalogCache() {
+        cachedCatalog = null;
     }
 
     public static boolean isFuel(MinecraftClient client, ItemStack stack) {
@@ -467,6 +477,15 @@ public final class SmeltingUtils {
             return Catalog.empty();
         }
 
+        String sessionKey = buildCatalogSessionKey(client);
+        long worldTime = client.world.getTime();
+        CachedCatalog cached = cachedCatalog;
+        if (cached != null
+            && cached.sessionKey().equals(sessionKey)
+            && worldTime - cached.builtAtTick() <= CATALOG_CACHE_TTL_TICKS) {
+            return cached.catalog();
+        }
+
         Map<String, List<SmeltingRecipeCandidate>> recipesByInput = new LinkedHashMap<>();
         Map<String, ProcessableBuilder> processableByInput = new LinkedHashMap<>();
         Set<String> seenKeys = new HashSet<>();
@@ -474,11 +493,19 @@ public final class SmeltingUtils {
         IntegratedServer integratedServer = getIntegratedServer(client);
         if (integratedServer != null) {
             var registries = integratedServer.getRegistryManager();
-            Iterable<?> recipes = getAllRecipesFromManager(integratedServer.getRecipeManager());
+            Iterable<?> recipes = RecipeIntrospectionHelper.getAllRecipesFromManager(integratedServer.getRecipeManager());
             populateRecipeType(recipes, StationType.FURNACE, registries, recipesByInput, processableByInput, seenKeys);
             populateRecipeType(recipes, StationType.BLAST_FURNACE, registries, recipesByInput, processableByInput, seenKeys);
             populateRecipeType(recipes, StationType.SMOKER, registries, recipesByInput, processableByInput, seenKeys);
         } else {
+            Object clientRecipeManager = RecipeIntrospectionHelper.getClientRecipeManager(client);
+            if (clientRecipeManager != null) {
+                Iterable<?> recipes = RecipeIntrospectionHelper.getAllRecipesFromManager(clientRecipeManager);
+                RegistryWrapper.WrapperLookup registries = client.world.getRegistryManager();
+                populateRecipeType(recipes, StationType.FURNACE, registries, recipesByInput, processableByInput, seenKeys);
+                populateRecipeType(recipes, StationType.BLAST_FURNACE, registries, recipesByInput, processableByInput, seenKeys);
+                populateRecipeType(recipes, StationType.SMOKER, registries, recipesByInput, processableByInput, seenKeys);
+            }
             populateRecipeBookRecipes(client, recipesByInput, processableByInput, seenKeys);
         }
 
@@ -495,7 +522,9 @@ public final class SmeltingUtils {
                 .sorted(recipeComparator(StationMode.AUTO))
                 .toList());
         }
-        return new Catalog(Map.copyOf(immutableRecipes), inputs, fuels);
+        Catalog catalog = new Catalog(Map.copyOf(immutableRecipes), inputs, fuels);
+        cachedCatalog = new CachedCatalog(sessionKey, worldTime, catalog);
+        return catalog;
     }
 
     private static void populateRecipeType(
@@ -511,66 +540,70 @@ public final class SmeltingUtils {
         }
 
         for (Object rawEntry : recipes) {
-            if (!(rawEntry instanceof RecipeEntry<?> recipeEntry)) {
-                continue;
-            }
-            if (!(recipeEntry.value() instanceof AbstractCookingRecipe recipe)) {
-                continue;
-            }
-            if (StationType.fromRecipeType(recipe.getType()) != stationType) {
-                continue;
-            }
-
-            for (RegistryEntry<Item> entry : recipe.ingredient().getMatchingItems().toList()) {
-                Item inputItem = entry.value();
-                if (inputItem == null || inputItem == Items.AIR) {
+            try {
+                if (!(rawEntry instanceof RecipeEntry<?> recipeEntry)) {
+                    continue;
+                }
+                if (!(recipeEntry.value() instanceof AbstractCookingRecipe recipe)) {
+                    continue;
+                }
+                if (StationType.fromRecipeType(recipe.getType()) != stationType) {
                     continue;
                 }
 
-                ItemStack inputPreview = new ItemStack(inputItem);
-                ItemStack result = recipe.craft(new SingleStackRecipeInput(inputPreview.copy()), registries);
-                if (result.isEmpty() || result.getItem() == Items.AIR) {
-                    continue;
-                }
+                for (RegistryEntry<Item> entry : recipe.ingredient().getMatchingItems().toList()) {
+                    Item inputItem = entry.value();
+                    if (inputItem == null || inputItem == Items.AIR) {
+                        continue;
+                    }
 
-                Identifier inputId = Registries.ITEM.getId(inputItem);
-                Identifier outputId = Registries.ITEM.getId(result.getItem());
-                if (inputId == null || outputId == null) {
-                    continue;
-                }
+                    ItemStack inputPreview = new ItemStack(inputItem);
+                    ItemStack result = recipe.craft(new SingleStackRecipeInput(inputPreview.copy()), registries);
+                    if (result.isEmpty() || result.getItem() == Items.AIR) {
+                        continue;
+                    }
 
-                String dedupeKey = inputId + "|" + outputId + "|" + stationType.name() + "|" + recipeEntry.id().getValue();
-                if (!seenKeys.add(dedupeKey)) {
-                    continue;
-                }
+                    Identifier inputId = Registries.ITEM.getId(inputItem);
+                    Identifier outputId = Registries.ITEM.getId(result.getItem());
+                    if (inputId == null || outputId == null) {
+                        continue;
+                    }
 
-                SmeltingRecipeCandidate candidate = new SmeltingRecipeCandidate(
-                    inputId.toString(),
-                    inputPreview.getName().getString(),
-                    inputPreview.copy(),
-                    outputId.toString(),
-                    result.getName().getString(),
-                    result.copy(),
-                    stationType,
-                    Math.max(1, recipe.getCookingTime()),
-                    Math.max(1, result.getCount()),
-                    recipe.getExperience(),
-                    recipeEntry.id().getValue().toString()
-                );
-                recipesByInput.computeIfAbsent(candidate.inputId(), ignored -> new ArrayList<>()).add(candidate);
+                    String dedupeKey = inputId + "|" + outputId + "|" + stationType.name() + "|" + recipeEntry.id().getValue();
+                    if (!seenKeys.add(dedupeKey)) {
+                        continue;
+                    }
 
-                processableByInput
-                    .computeIfAbsent(
-                        candidate.inputId(),
-                        ignored -> new ProcessableBuilder(
+                    SmeltingRecipeCandidate candidate = new SmeltingRecipeCandidate(
+                        inputId.toString(),
+                        inputPreview.getName().getString(),
+                        inputPreview.copy(),
+                        outputId.toString(),
+                        result.getName().getString(),
+                        result.copy(),
+                        stationType,
+                        Math.max(1, recipe.getCookingTime()),
+                        Math.max(1, result.getCount()),
+                        recipe.getExperience(),
+                        recipeEntry.id().getValue().toString()
+                    );
+                    recipesByInput.computeIfAbsent(candidate.inputId(), ignored -> new ArrayList<>()).add(candidate);
+
+                    processableByInput
+                        .computeIfAbsent(
                             candidate.inputId(),
-                            candidate.inputDisplayName(),
-                            candidate.inputPreviewStack(),
-                            candidate.outputDisplayName(),
-                            candidate.outputPreviewStack()
+                            ignored -> new ProcessableBuilder(
+                                candidate.inputId(),
+                                candidate.inputDisplayName(),
+                                candidate.inputPreviewStack(),
+                                candidate.outputDisplayName(),
+                                candidate.outputPreviewStack()
+                            )
                         )
-                    )
-                    .addStation(candidate.stationType(), candidate.outputDisplayName(), candidate.outputPreviewStack());
+                        .addStation(candidate.stationType(), candidate.outputDisplayName(), candidate.outputPreviewStack());
+                }
+            } catch (RuntimeException ignored) {
+                // Skip malformed or unsupported cooking recipes instead of crashing picker initialization.
             }
         }
     }
@@ -585,112 +618,92 @@ public final class SmeltingUtils {
         recipeBook.refresh();
         for (RecipeResultCollection collection : recipeBook.getOrderedResults()) {
             for (RecipeDisplayEntry entry : collection.getAllRecipes()) {
-                if (!(entry.display() instanceof FurnaceRecipeDisplay display)) {
-                    continue;
-                }
+                try {
+                    if (!(entry.display() instanceof FurnaceRecipeDisplay display)) {
+                        continue;
+                    }
 
-                StationType stationType = stationTypeFromCategory(entry.category());
-                if (stationType == null) {
-                    continue;
-                }
+                    StationType stationType = stationTypeFromCategory(entry.category());
+                    if (stationType == null) {
+                        continue;
+                    }
 
-                ItemStack inputStack = display.ingredient().getFirst(EMPTY_CONTEXT);
-                ItemStack resultStack = display.result().getFirst(EMPTY_CONTEXT);
-                if (inputStack.isEmpty() || resultStack.isEmpty()) {
-                    continue;
-                }
+                    ItemStack inputStack = safeGetFirst(display.ingredient());
+                    ItemStack resultStack = safeGetFirst(display.result());
+                    if (inputStack.isEmpty() || resultStack.isEmpty()) {
+                        continue;
+                    }
 
-                Identifier inputId = Registries.ITEM.getId(inputStack.getItem());
-                Identifier outputId = Registries.ITEM.getId(resultStack.getItem());
-                if (inputId == null || outputId == null) {
-                    continue;
-                }
+                    Identifier inputId = Registries.ITEM.getId(inputStack.getItem());
+                    Identifier outputId = Registries.ITEM.getId(resultStack.getItem());
+                    if (inputId == null || outputId == null) {
+                        continue;
+                    }
 
-                String dedupeKey = inputId + "|" + outputId + "|" + stationType.name() + "|" + entry.id().index();
-                if (!seenKeys.add(dedupeKey)) {
-                    continue;
-                }
+                    String dedupeKey = inputId + "|" + outputId + "|" + stationType.name() + "|" + entry.id().index();
+                    if (!seenKeys.add(dedupeKey)) {
+                        continue;
+                    }
 
-                SmeltingRecipeCandidate candidate = new SmeltingRecipeCandidate(
-                    inputId.toString(),
-                    inputStack.getName().getString(),
-                    inputStack.copy(),
-                    outputId.toString(),
-                    resultStack.getName().getString(),
-                    resultStack.copy(),
-                    stationType,
-                    Math.max(1, display.duration()),
-                    Math.max(1, resultStack.getCount()),
-                    display.experience(),
-                    "recipe_book:" + entry.id().index()
-                );
-                recipesByInput.computeIfAbsent(candidate.inputId(), ignored -> new ArrayList<>()).add(candidate);
-                processableByInput
-                    .computeIfAbsent(
-                        candidate.inputId(),
-                        ignored -> new ProcessableBuilder(
+                    SmeltingRecipeCandidate candidate = new SmeltingRecipeCandidate(
+                        inputId.toString(),
+                        inputStack.getName().getString(),
+                        inputStack.copy(),
+                        outputId.toString(),
+                        resultStack.getName().getString(),
+                        resultStack.copy(),
+                        stationType,
+                        Math.max(1, display.duration()),
+                        Math.max(1, resultStack.getCount()),
+                        display.experience(),
+                        "recipe_book:" + entry.id().index()
+                    );
+                    recipesByInput.computeIfAbsent(candidate.inputId(), ignored -> new ArrayList<>()).add(candidate);
+                    processableByInput
+                        .computeIfAbsent(
                             candidate.inputId(),
-                            candidate.inputDisplayName(),
-                            candidate.inputPreviewStack(),
-                            candidate.outputDisplayName(),
-                            candidate.outputPreviewStack()
+                            ignored -> new ProcessableBuilder(
+                                candidate.inputId(),
+                                candidate.inputDisplayName(),
+                                candidate.inputPreviewStack(),
+                                candidate.outputDisplayName(),
+                                candidate.outputPreviewStack()
+                            )
                         )
-                    )
-                    .addStation(candidate.stationType(), candidate.outputDisplayName(), candidate.outputPreviewStack());
+                        .addStation(candidate.stationType(), candidate.outputDisplayName(), candidate.outputPreviewStack());
+                } catch (RuntimeException ignored) {
+                    // Skip recipe book entries that cannot be resolved on this client/session.
+                }
             }
         }
     }
 
-    private static Iterable<?> getAllRecipesFromManager(Object recipeManager) {
-        if (recipeManager == null) {
-            return List.of();
+    private static ItemStack safeGetFirst(net.minecraft.recipe.display.SlotDisplay slotDisplay) {
+        if (slotDisplay == null) {
+            return ItemStack.EMPTY;
         }
-
         try {
-            for (var method : recipeManager.getClass().getMethods()) {
-                if (method.getParameterCount() != 0) {
-                    continue;
-                }
-                Object result = method.invoke(recipeManager);
-                if (result instanceof Iterable<?> iterable && looksLikeRecipeEntries(iterable)) {
-                    return iterable;
-                }
-                if (result instanceof Map<?, ?> map && looksLikeRecipeEntryValues(map)) {
-                    return map.values();
-                }
-            }
-        } catch (Exception ignored) {
+            ItemStack stack = slotDisplay.getFirst(EMPTY_CONTEXT);
+            return stack != null ? stack : ItemStack.EMPTY;
+        } catch (RuntimeException ignored) {
+            return ItemStack.EMPTY;
         }
-
-        try {
-            for (var field : recipeManager.getClass().getDeclaredFields()) {
-                field.setAccessible(true);
-                Object result = field.get(recipeManager);
-                if (result instanceof Iterable<?> iterable && looksLikeRecipeEntries(iterable)) {
-                    return iterable;
-                }
-                if (result instanceof Map<?, ?> map && looksLikeRecipeEntryValues(map)) {
-                    return map.values();
-                }
-            }
-        } catch (Exception ignored) {
-        }
-
-        return List.of();
     }
 
-    private static boolean looksLikeRecipeEntries(Iterable<?> iterable) {
-        for (Object entry : iterable) {
-            return entry instanceof RecipeEntry<?>;
+    private static String buildCatalogSessionKey(MinecraftClient client) {
+        if (client == null) {
+            return "no-client";
         }
-        return false;
-    }
-
-    private static boolean looksLikeRecipeEntryValues(Map<?, ?> map) {
-        for (Object value : map.values()) {
-            return value instanceof RecipeEntry<?>;
+        if (client.getServer() != null && !client.getServer().isRemote()) {
+            return "singleplayer:" + client.getServer().getSaveProperties().getLevelName();
         }
-        return false;
+        if (client.getCurrentServerEntry() != null && client.getCurrentServerEntry().address != null) {
+            return "multiplayer:" + client.getCurrentServerEntry().address;
+        }
+        if (client.world != null) {
+            return "world:" + client.world.getRegistryKey().getValue();
+        }
+        return "unknown-session";
     }
 
     private static StationType stationTypeFromCategory(RecipeBookCategory category) {
