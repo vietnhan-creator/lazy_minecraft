@@ -301,7 +301,7 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         InputLockManager lockManager = BotManagerMod.getInputLockManager();
         if (!lockManager.tryAcquire(this, InputLockManager.Priority.NORMAL)) {
             setStatus(NodeStatus.RUNNING, "Paused: Awaiting Input Lock...");
-            pauseForInputLock();
+            pauseForInputLock(client);
             return;
         }
         lockManager.refresh(this);
@@ -651,6 +651,9 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             return false;
         }
         furnaceCrafter = crafter;
+        closeCurrentScreenIfOpen(client);
+        stationWorkflow.onStop(client);
+        syncStationWorkflowState();
         BotManagerMod.getInputLockManager().release(this);
         internalState = State.CRAFTING_PREREQUISITE_FURNACE;
         setStatus(NodeStatus.RUNNING, "Crafting prerequisite Furnace...");
@@ -961,7 +964,7 @@ public class AutoSmeltNode extends AbstractPipelineNode {
                     return false;
                 }
                 if (!(client.player.currentScreenHandler instanceof PlayerScreenHandler handler)) {
-                    client.player.closeHandledScreen();
+                    closeCurrentScreenIfOpen(client);
                     setStatus(NodeStatus.RUNNING, "Returning to inventory before placing workstation...");
                     return false;
                 }
@@ -1113,7 +1116,7 @@ public class AutoSmeltNode extends AbstractPipelineNode {
             return false;
         }
         if (client.currentScreen != null) {
-            client.player.closeHandledScreen();
+            closeCurrentScreenIfOpen(client);
             setStatus(NodeStatus.RUNNING, "Closing inventory before placing " + stationType.getLabel() + "...");
             return false;
         }
@@ -1230,7 +1233,7 @@ public class AutoSmeltNode extends AbstractPipelineNode {
     }
 
     private void advanceToNextTarget(MinecraftClient client, String statusDetail) {
-        closeStationScreenIfOpen(client);
+        closeCurrentScreenIfOpen(client);
         currentTargetIndex++;
         currentCandidates = List.of();
         currentCandidate = null;
@@ -1251,16 +1254,32 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         }
     }
 
+    private void closeCurrentScreenIfOpen(MinecraftClient client) {
+        if (client == null || client.player == null) {
+            return;
+        }
+        if (client.player.currentScreenHandler != client.player.playerScreenHandler) {
+            client.player.closeHandledScreen();
+        }
+        if (client.currentScreen != null) {
+            client.setScreen(null);
+        }
+    }
+
     private void clearPlacedStationState() {
         placedStationByUs = false;
         placedStationType = null;
     }
 
     private void stopWithStatus(MinecraftClient client, NodeStatus status, String logMsg, String actionbarMsg) {
-        closeStationScreenIfOpen(client);
+        closeCurrentScreenIfOpen(client);
         stationWorkflow.onStop(client);
         syncStationWorkflowState();
         BlockInteractionHelper.resetBlockBreaking(client);
+        if (furnaceCrafter != null) {
+            furnaceCrafter.onStop(client);
+            furnaceCrafter = null;
+        }
         setStatus(status, logMsg);
         if (client != null && client.player != null && actionbarMsg != null) {
             client.player.sendMessage(Text.literal(actionbarMsg), true);
@@ -1268,7 +1287,10 @@ public class AutoSmeltNode extends AbstractPipelineNode {
         internalState = status == NodeStatus.SUCCESS ? State.SUCCESS : State.FAILURE;
     }
 
-    private void pauseForInputLock() {
+    private void pauseForInputLock(MinecraftClient client) {
+        closeCurrentScreenIfOpen(client);
+        stationWorkflow.onStop(client);
+        syncStationWorkflowState();
         BotManagerMod.getNavigationController().cancelOwner(this);
     }
 
@@ -1308,7 +1330,7 @@ public class AutoSmeltNode extends AbstractPipelineNode {
 
     @Override
     public void onStop(MinecraftClient client) {
-        closeStationScreenIfOpen(client);
+        closeCurrentScreenIfOpen(client);
         stationWorkflow.onStop(client);
         syncStationWorkflowState();
         BlockInteractionHelper.resetBlockBreaking(client);

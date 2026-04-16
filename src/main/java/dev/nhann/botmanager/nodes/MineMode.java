@@ -1,7 +1,7 @@
 package dev.nhann.botmanager.nodes;
 
 public enum MineMode {
-    AUTO_SEARCH,    // Baritone searches for specified block types
-    SPECIFIC_BLOCK, // Baritone mines a single exact coordinate
-    DIRECTIONAL     // Baritone mines in a specific direction
+    AUTO_SEARCH,    // Let Baritone search and mine a chosen block type
+    SPECIFIC_BLOCK, // Navigate to one exact block, then mine that block
+    DIRECTIONAL     // Mine forward from a fixed start position and rotation
 }

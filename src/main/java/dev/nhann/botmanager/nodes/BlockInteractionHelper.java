@@ -27,19 +27,6 @@ public final class BlockInteractionHelper {
     private BlockInteractionHelper() {
     }
 
-    public static boolean isBlockVisible(MinecraftClient client, BlockPos pos) {
-        return findVisibleHit(client, pos) != null;
-    }
-
-    public static boolean faceBlock(MinecraftClient client, BlockPos pos) {
-        BlockHitResult hit = findVisibleHit(client, pos);
-        if (hit == null) {
-            return false;
-        }
-        applyPlayerRotation(client, hit.getPos());
-        return true;
-    }
-
     public static boolean canBreakVisibleBlock(MinecraftClient client, BlockPos pos) {
         if (client == null || client.player == null || pos == null) {
             return false;

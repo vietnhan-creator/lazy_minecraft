@@ -2,6 +2,7 @@ package dev.nhann.botmanager.nodes;
 
 import baritone.api.pathing.goals.GoalNear;
 import dev.nhann.botmanager.BotManagerMod;
+import dev.nhann.botmanager.orchestrator.InputLockManager;
 import dev.nhann.botmanager.runtime.navigation.NavigationHandle;
 import dev.nhann.botmanager.runtime.navigation.NavigationListener;
 import dev.nhann.botmanager.runtime.navigation.NavigationRequest;
@@ -41,65 +42,42 @@ public class GotoNode extends AbstractPipelineNode {
             setStatus(NodeStatus.FAILURE, "Player unavailable");
             return;
         }
-
-        BlockPos goalPos = new BlockPos(targetX, targetY, targetZ);
-        navigationHandle = BotManagerMod.getNavigationController().start(
-            NavigationRequest.builder(this, new GoalNear(goalPos, toleranceBlocks), "Going to target")
-                .completionChecker(mc -> mc != null
-                    && mc.player != null
-                    && distanceSq(mc) <= (double) toleranceBlocks * (double) toleranceBlocks)
-                .distanceSqProvider(this::distanceSq)
-                .build(),
-            new NavigationListener() {
-                @Override
-                public void onCalculatingPath(NavigationHandle handle) {
-                    latestNavigationState = NavigationSessionState.CALCULATING_PATH;
-                    lastNavigationDetail = "Calculating path...";
-                }
-
-                @Override
-                public void onExecuting(NavigationHandle handle) {
-                    latestNavigationState = NavigationSessionState.EXECUTING;
-                    lastNavigationDetail = "Executing path...";
-                }
-
-                @Override
-                public void onReached(NavigationHandle handle) {
-                    latestNavigationState = NavigationSessionState.REACHED;
-                    lastNavigationDetail = "Reached target";
-                }
-
-                @Override
-                public void onStuck(NavigationHandle handle) {
-                    latestNavigationState = NavigationSessionState.STUCK;
-                    lastNavigationDetail = "Movement stalled";
-                }
-
-                @Override
-                public void onFailed(NavigationHandle handle) {
-                    latestNavigationState = NavigationSessionState.FAILED;
-                    lastNavigationDetail = "Baritone stopped before goal";
-                }
-
-                @Override
-                public void onInvalidated(NavigationHandle handle) {
-                    latestNavigationState = NavigationSessionState.INVALIDATED;
-                    lastNavigationDetail = "Goal became invalid";
-                }
-
-                @Override
-                public void onCancelled(NavigationHandle handle) {
-                    latestNavigationState = NavigationSessionState.CANCELLED;
-                    lastNavigationDetail = "Navigation cancelled";
-                }
-            }
-        );
-        setStatus(NodeStatus.RUNNING, lastNavigationDetail);
+        setStatus(NodeStatus.RUNNING, "Awaiting input lock...");
     }
 
     @Override
     public void onTick(MinecraftClient client) {
-        if (getStatus() != NodeStatus.RUNNING || client.player == null || navigationHandle == null) {
+        if (getStatus() != NodeStatus.RUNNING || client.player == null) {
+            return;
+        }
+
+        InputLockManager lockManager = BotManagerMod.getInputLockManager();
+        if (!lockManager.tryAcquire(this, InputLockManager.Priority.NORMAL)) {
+            pauseForInputLock();
+            setStatus(NodeStatus.RUNNING, "Awaiting input lock...");
+            return;
+        }
+        lockManager.refresh(this);
+
+        if (navigationHandle == null) {
+            if (latestNavigationState == NavigationSessionState.REACHED) {
+                setStatus(NodeStatus.SUCCESS, "Reached target");
+                return;
+            }
+            if (latestNavigationState == NavigationSessionState.STUCK) {
+                setStatus(NodeStatus.FAILURE, "Movement stalled");
+                return;
+            }
+            if (latestNavigationState == NavigationSessionState.FAILED) {
+                setStatus(NodeStatus.FAILURE, "Baritone stopped before goal");
+                return;
+            }
+            if (latestNavigationState == NavigationSessionState.INVALIDATED) {
+                setStatus(NodeStatus.FAILURE, "Goal became invalid");
+                return;
+            }
+            startNavigation();
+            setStatus(NodeStatus.RUNNING, lastNavigationDetail);
             return;
         }
 
@@ -138,6 +116,7 @@ public class GotoNode extends AbstractPipelineNode {
             BotManagerMod.getNavigationController().cancel(navigationHandle);
             navigationHandle = null;
         }
+        BotManagerMod.getInputLockManager().release(this);
     }
 
     @Override
@@ -194,6 +173,71 @@ public class GotoNode extends AbstractPipelineNode {
 
     private double distanceSq(MinecraftClient client) {
         return client.player.getPos().squaredDistanceTo(Vec3d.ofCenter(new BlockPos(targetX, targetY, targetZ)));
+    }
+
+    private void startNavigation() {
+        BlockPos goalPos = new BlockPos(targetX, targetY, targetZ);
+        navigationHandle = BotManagerMod.getNavigationController().start(
+            NavigationRequest.builder(this, new GoalNear(goalPos, toleranceBlocks), "Going to target")
+                .completionChecker(mc -> mc != null
+                    && mc.player != null
+                    && distanceSq(mc) <= (double) toleranceBlocks * (double) toleranceBlocks)
+                .distanceSqProvider(this::distanceSq)
+                .build(),
+            new NavigationListener() {
+                @Override
+                public void onCalculatingPath(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.CALCULATING_PATH;
+                    lastNavigationDetail = "Calculating path...";
+                }
+
+                @Override
+                public void onExecuting(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.EXECUTING;
+                    lastNavigationDetail = "Executing path...";
+                }
+
+                @Override
+                public void onReached(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.REACHED;
+                    lastNavigationDetail = "Reached target";
+                }
+
+                @Override
+                public void onStuck(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.STUCK;
+                    lastNavigationDetail = "Movement stalled";
+                }
+
+                @Override
+                public void onFailed(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.FAILED;
+                    lastNavigationDetail = "Baritone stopped before goal";
+                }
+
+                @Override
+                public void onInvalidated(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.INVALIDATED;
+                    lastNavigationDetail = "Goal became invalid";
+                }
+
+                @Override
+                public void onCancelled(NavigationHandle handle) {
+                    latestNavigationState = NavigationSessionState.CANCELLED;
+                    lastNavigationDetail = "Navigation cancelled";
+                    navigationHandle = null;
+                }
+            }
+        );
+    }
+
+    private void pauseForInputLock() {
+        if (navigationHandle != null) {
+            BotManagerMod.getNavigationController().cancel(navigationHandle);
+            navigationHandle = null;
+        }
+        latestNavigationState = null;
+        lastNavigationDetail = "Awaiting input lock...";
     }
 
     private int coerceInt(Object value, int fallback) {

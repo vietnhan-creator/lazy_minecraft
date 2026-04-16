@@ -274,8 +274,6 @@ public class AutoCraftNode extends AbstractPipelineNode {
             return;
         }
 
-        stateTicks++;
-
         if (internalState == State.CRAFTING_PREREQUISITE) {
             tickCraftingPrerequisite(client);
             return;
@@ -284,10 +282,11 @@ public class AutoCraftNode extends AbstractPipelineNode {
         InputLockManager lockManager = dev.nhann.botmanager.BotManagerMod.getInputLockManager();
         if (!lockManager.tryAcquire(this, InputLockManager.Priority.NORMAL)) {
             setStatus(NodeStatus.RUNNING, "Paused: Awaiting Input Lock...");
-            pauseForInputLock();
+            pauseForInputLock(client);
             return;
         }
         lockManager.refresh(this);
+        stateTicks++;
 
         switch (internalState) {
             case PREPARING -> tickPreparing(client);
@@ -642,6 +641,8 @@ public class AutoCraftNode extends AbstractPipelineNode {
             ? describeItem(plan.itemId())
             : plan.displayName());
         prerequisiteReason = PrerequisiteReason.TARGET_MATERIALS;
+        closeCraftingScreenIfOpen(client);
+        tableWorkflow.onStop(client);
         BotManagerMod.getInputLockManager().release(this);
         internalState = State.CRAFTING_PREREQUISITE;
         stateTicks = 0;
@@ -659,6 +660,8 @@ public class AutoCraftNode extends AbstractPipelineNode {
         }
         prerequisiteSummary = "Crafting prerequisite Crafting Table";
         prerequisiteReason = PrerequisiteReason.CRAFTING_TABLE;
+        closeCraftingScreenIfOpen(client);
+        tableWorkflow.onStop(client);
         BotManagerMod.getInputLockManager().release(this);
         internalState = State.CRAFTING_PREREQUISITE;
         stateTicks = 0;
@@ -940,7 +943,7 @@ public class AutoCraftNode extends AbstractPipelineNode {
                     return false;
                 }
                 if (!(client.player.currentScreenHandler instanceof PlayerScreenHandler handler)) {
-                    client.player.closeHandledScreen();
+                    closeCraftingScreenIfOpen(client);
                     setStatus(NodeStatus.RUNNING, "Returning to inventory before placing Crafting Table...");
                     return false;
                 }
@@ -1425,6 +1428,12 @@ public class AutoCraftNode extends AbstractPipelineNode {
         closeCraftingScreenIfOpen(client);
         tableWorkflow.onStop(client);
         BlockInteractionHelper.resetBlockBreaking(client);
+        if (prerequisiteCrafter != null) {
+            prerequisiteCrafter.onStop(client);
+            prerequisiteCrafter = null;
+        }
+        prerequisiteSummary = "";
+        prerequisiteReason = PrerequisiteReason.TARGET_MATERIALS;
         setStatus(status, logMsg);
         if (client.player != null && actionbarMsg != null) {
             client.player.sendMessage(Text.literal(actionbarMsg), true);
@@ -1432,7 +1441,9 @@ public class AutoCraftNode extends AbstractPipelineNode {
         internalState = status == NodeStatus.SUCCESS ? State.SUCCESS : State.FAILURE;
     }
 
-    private void pauseForInputLock() {
+    private void pauseForInputLock(MinecraftClient client) {
+        closeCraftingScreenIfOpen(client);
+        tableWorkflow.onStop(client);
         BotManagerMod.getNavigationController().cancelOwner(this);
     }
 

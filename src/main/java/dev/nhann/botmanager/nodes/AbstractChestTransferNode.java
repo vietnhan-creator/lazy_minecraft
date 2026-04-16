@@ -84,9 +84,8 @@ public abstract class AbstractChestTransferNode extends AbstractPipelineNode {
             return;
         }
 
-        startChestNavigation();
         phase = Phase.NAVIGATING;
-        setStatus(NodeStatus.RUNNING, actionLabel() + ": navigating");
+        setStatus(NodeStatus.RUNNING, actionLabel() + ": awaiting input lock");
     }
 
     @Override
@@ -94,11 +93,14 @@ public abstract class AbstractChestTransferNode extends AbstractPipelineNode {
         if (getStatus() != NodeStatus.RUNNING || client.player == null || client.interactionManager == null) {
             return;
         }
+        if (!validateActiveChest(client)) {
+            return;
+        }
 
         InputLockManager lockManager = dev.nhann.botmanager.BotManagerMod.getInputLockManager();
         if (!lockManager.tryAcquire(this, InputLockManager.Priority.NORMAL)) {
             setStatus(NodeStatus.RUNNING, actionLabel() + ": awaiting input lock");
-            pauseForInputLock();
+            pauseForInputLock(client);
             return;
         }
         lockManager.refresh(this);
@@ -118,9 +120,7 @@ public abstract class AbstractChestTransferNode extends AbstractPipelineNode {
     @Override
     public void onStop(MinecraftClient client) {
         cancelNavigation();
-        if (client.player != null && client.player.currentScreenHandler != client.player.playerScreenHandler) {
-            client.player.closeHandledScreen();
-        }
+        closeContainerScreenIfOpen(client);
         dev.nhann.botmanager.BotManagerMod.getInputLockManager().release(this);
     }
 
@@ -217,6 +217,17 @@ public abstract class AbstractChestTransferNode extends AbstractPipelineNode {
             setStatus(NodeStatus.RUNNING, actionLabel() + ": moving to container");
             return;
         }
+        if ((navigationState == NavigationSessionState.STUCK
+            || navigationState == NavigationSessionState.FAILED
+            || navigationState == NavigationSessionState.CANCELLED)
+            && canInteract(client, activeChest.getPos())) {
+            cancelNavigation();
+            phase = Phase.INTERACTING;
+            phaseTicks = 0;
+            interactionAttempts = 0;
+            setStatus(NodeStatus.RUNNING, actionLabel() + ": opening container");
+            return;
+        }
         if (navigationState == NavigationSessionState.STUCK) {
             setStatus(NodeStatus.FAILURE, "Could not reach container");
             return;
@@ -230,7 +241,10 @@ public abstract class AbstractChestTransferNode extends AbstractPipelineNode {
             return;
         }
         if (navigationState == NavigationSessionState.CANCELLED) {
-            setStatus(NodeStatus.FAILURE, "Navigation cancelled");
+            cancelNavigation();
+            phaseTicks = 0;
+            startChestNavigation();
+            setStatus(NodeStatus.RUNNING, actionLabel() + ": reacquiring container");
         }
     }
 
@@ -397,9 +411,7 @@ public abstract class AbstractChestTransferNode extends AbstractPipelineNode {
     }
 
     private void tickClose(MinecraftClient client) {
-        if (client.player.currentScreenHandler != client.player.playerScreenHandler) {
-            client.player.closeHandledScreen();
-        }
+        closeContainerScreenIfOpen(client);
         setStatus(NodeStatus.SUCCESS, successDetail());
     }
 
@@ -477,13 +489,47 @@ public abstract class AbstractChestTransferNode extends AbstractPipelineNode {
         latestNavigationState = null;
     }
 
-    private void pauseForInputLock() {
+    private void pauseForInputLock(MinecraftClient client) {
         cancelNavigation();
-        if (phase == Phase.INTERACTING) {
+        closeContainerScreenIfOpen(client);
+        pendingSlot = -1;
+        pendingCount = 0;
+        transferCooldown = 0;
+        failedTransferAttempts = 0;
+        if (phase == Phase.INTERACTING || phase == Phase.WAITING_FOR_SCREEN || phase == Phase.TRANSFERRING || phase == Phase.CLOSING) {
             phase = Phase.NAVIGATING;
             phaseTicks = 0;
             interactionAttempts = 0;
         }
+    }
+
+    private void closeContainerScreenIfOpen(MinecraftClient client) {
+        if (client == null || client.player == null) {
+            return;
+        }
+        if (client.player.currentScreenHandler instanceof GenericContainerScreenHandler) {
+            client.player.closeHandledScreen();
+        }
+    }
+
+    private boolean validateActiveChest(MinecraftClient client) {
+        if (activeChest == null) {
+            setStatus(NodeStatus.FAILURE, "Container is no longer selected");
+            return false;
+        }
+        if (!ChestRegistry.isEntryAvailableInCurrentWorld(activeChest, client)) {
+            setStatus(NodeStatus.FAILURE, "Container is no longer available in this world");
+            return false;
+        }
+        if (activeChest.isVirtual() || !ChestRegistry.isTransferCompatible(activeChest)) {
+            setStatus(NodeStatus.FAILURE, "Container type is no longer supported");
+            return false;
+        }
+        if (activeChest.isBlocked() && phase != Phase.TRANSFERRING && phase != Phase.CLOSING) {
+            setStatus(NodeStatus.FAILURE, "Container became blocked");
+            return false;
+        }
+        return true;
     }
 
     protected abstract String actionLabel();
