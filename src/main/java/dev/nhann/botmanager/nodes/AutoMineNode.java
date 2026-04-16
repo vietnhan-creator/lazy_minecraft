@@ -366,6 +366,9 @@ public class AutoMineNode extends AbstractPipelineNode {
         if (mode == MineMode.DIRECTIONAL || mode == MineMode.SPECIFIC_BLOCK) {
             // Manual stationary mining logic
             performForceMine(client);
+            if (internalState != State.MINING) {
+                return;
+            }
         } else {
             // Standard Baritone search mining
             boolean isMining = BaritoneAPI.getProvider().getPrimaryBaritone().getMineProcess().isActive();
@@ -430,7 +433,8 @@ public class AutoMineNode extends AbstractPipelineNode {
         if (useRefinedSpecificFlow) {
             BlockState manualState = client.world.getBlockState(targetPos);
             if (manualState.isAir()) {
-                if (shouldFinishSpecificBlock(client, targetPos)) {
+                BlockInteractionHelper.resetBlockBreaking(client);
+                if (!continuousMining || shouldFinishSpecificBlock(client, targetPos)) {
                     stopWithStatus(client, NodeStatus.SUCCESS, "Mining complete", "Finished");
                 }
                 return;
@@ -446,6 +450,11 @@ public class AutoMineNode extends AbstractPipelineNode {
 
             if (!tryBreakManualTarget(client, targetPos, manualState)) {
                 handleSpecificBlockBlocked(client, targetPos);
+                return;
+            }
+
+            if (!continuousMining && client.world.getBlockState(targetPos).isAir()) {
+                stopWithStatus(client, NodeStatus.SUCCESS, "Mining complete", "Finished");
             }
             return;
         }
@@ -589,14 +598,13 @@ public class AutoMineNode extends AbstractPipelineNode {
     }
 
     private boolean shouldFinishSpecificBlock(MinecraftClient client, BlockPos targetPos) {
-        if (client == null || client.player == null || targetPos == null) {
+        if (client == null || targetPos == null) {
             return false;
         }
-        boolean shouldFinish = continuousMining
-            ? (elapsedTicks - lastBlockFoundTick) > (noBlockTimeout * 20)
-            : internalStateTicks >= 20;
-        return shouldFinish
-            && client.player.squaredDistanceTo(Vec3d.ofCenter(targetPos)) <= SPECIFIC_BLOCK_APPROACH_DISTANCE_SQ;
+        if (!continuousMining) {
+            return client.world != null && client.world.getBlockState(targetPos).isAir();
+        }
+        return (elapsedTicks - lastBlockFoundTick) > (noBlockTimeout * 20);
     }
 
     private void flushCompletedManualTarget(MinecraftClient client) {
@@ -763,16 +771,7 @@ public class AutoMineNode extends AbstractPipelineNode {
             return;
         }
 
-        boolean near = false;
-        if (client != null && client.player != null) {
-            double dx = client.player.getX() - targetX;
-            double dy = client.player.getY() - targetY;
-            double dz = client.player.getZ() - targetZ;
-            double distSq = dx * dx + dy * dy + dz * dz;
-            near = distSq < 2.25D;
-        }
-
-        if (mode == MineMode.DIRECTIONAL && (near || (targetX == 0 && targetY == 0 && targetZ == 0))) {
+        if (mode == MineMode.DIRECTIONAL && (isNearDirectionalStart(client) || (targetX == 0 && targetY == 0 && targetZ == 0))) {
             startMining(client);
         } else if (mode == MineMode.DIRECTIONAL) {
             startDirectionalNavigation();
@@ -1076,10 +1075,8 @@ public class AutoMineNode extends AbstractPipelineNode {
         Vec3d eyePos = client.player.getEyePos();
         Vec3d lookVec = client.player.getRotationVec(1.0F).normalize();
         double searchDistance = Math.max(1.0D, mineDistance);
-        LinkedHashSet<BlockPos> candidates = new LinkedHashSet<>();
-
-        if (currentTargetPos != null) {
-            candidates.add(currentTargetPos.toImmutable());
+        if (currentTargetPos != null && isDirectionalMineCandidate(client, eyePos, lookVec, currentTargetPos, searchDistance)) {
+            return currentTargetPos.toImmutable();
         }
 
         BlockHitResult directHit = client.world.raycast(new RaycastContext(
@@ -1089,34 +1086,16 @@ public class AutoMineNode extends AbstractPipelineNode {
             RaycastContext.FluidHandling.NONE,
             client.player
         ));
-        if (directHit.getType() == HitResult.Type.BLOCK) {
-            candidates.add(directHit.getBlockPos().toImmutable());
+        if (directHit.getType() != HitResult.Type.BLOCK) {
+            return null;
         }
-
-        int sampleSteps = Math.max(2, mineDistance * 2);
-        for (int step = 1; step <= sampleSteps; step++) {
-            double distance = searchDistance * step / sampleSteps;
-            BlockPos samplePos = BlockPos.ofFloored(eyePos.add(lookVec.multiply(distance)));
-            candidates.add(samplePos.toImmutable());
-            candidates.add(samplePos.up().toImmutable());
-            candidates.add(samplePos.down().toImmutable());
-        }
-
-        BlockPos bestTarget = null;
-        double bestScore = Double.MAX_VALUE;
-        for (BlockPos candidate : candidates) {
-            double score = scoreDirectionalMineCandidate(client, eyePos, lookVec, candidate, searchDistance);
-            if (!Double.isFinite(score) || score >= bestScore) {
-                continue;
-            }
-            bestScore = score;
-            bestTarget = candidate.toImmutable();
-        }
-
-        return bestTarget;
+        BlockPos directTarget = directHit.getBlockPos();
+        return isDirectionalMineCandidate(client, eyePos, lookVec, directTarget, searchDistance)
+            ? directTarget.toImmutable()
+            : null;
     }
 
-    private double scoreDirectionalMineCandidate(
+    private boolean isDirectionalMineCandidate(
         MinecraftClient client,
         Vec3d eyePos,
         Vec3d lookVec,
@@ -1124,25 +1103,25 @@ public class AutoMineNode extends AbstractPipelineNode {
         double searchDistance
     ) {
         if (client == null || client.world == null || candidate == null) {
-            return Double.NaN;
+            return false;
         }
 
         BlockState state = client.world.getBlockState(candidate);
         if (state.isAir() || state.getHardness(client.world, candidate) < 0.0F) {
-            return Double.NaN;
+            return false;
         }
         if (!BlockInteractionHelper.canBreakVisibleBlock(client, candidate)) {
-            return Double.NaN;
+            return false;
         }
 
         Vec3d toCandidate = Vec3d.ofCenter(candidate).subtract(eyePos);
         double projectedDistance = toCandidate.dotProduct(lookVec);
         if (projectedDistance < 0.0D || projectedDistance > searchDistance + 1.0D) {
-            return Double.NaN;
+            return false;
         }
 
         double perpendicularDistanceSq = Math.max(0.0D, toCandidate.lengthSquared() - projectedDistance * projectedDistance);
-        return perpendicularDistanceSq * 8.0D + projectedDistance;
+        return perpendicularDistanceSq <= 1.25D;
     }
 
     private boolean tryStartSpecificBlockReposition(MinecraftClient client, BlockPos targetPos, String statusDetail) {

@@ -28,6 +28,7 @@ public final class StationWorkflow {
     private static final int DEFAULT_PLACE_RETRY_TICKS = 8;
     private static final int DEFAULT_MAX_PLACE_ATTEMPTS = 8;
     private static final int DEFAULT_STAND_POSITION_COOLDOWN_TICKS = 100;
+    private static final int DEFAULT_STATION_POSITION_COOLDOWN_TICKS = 200;
     private static final double INTERACTION_SAFETY_MARGIN = 0.25D;
 
     public enum EnsureProgress {
@@ -95,6 +96,7 @@ public final class StationWorkflow {
     private final NavigationController navigationController;
     private final WorldAckTracker ackTracker = new WorldAckTracker();
     private final Map<BlockPos, Integer> blockedStandPositions = new HashMap<>();
+    private final Map<BlockPos, Integer> blockedStationPositions = new HashMap<>();
 
     private Phase phase = Phase.IDLE;
     private NavigationHandle navigationHandle;
@@ -109,6 +111,7 @@ public final class StationWorkflow {
     private int phaseTicks;
     private int workflowTicks;
     private boolean placedByUs;
+    private boolean placementSneakHeld;
     private String failureDetail = "";
 
     public StationWorkflow(NavigationController navigationController) {
@@ -132,6 +135,8 @@ public final class StationWorkflow {
         failureDetail = "";
         ackTracker.reset();
         blockedStandPositions.clear();
+        blockedStationPositions.clear();
+        placementSneakHeld = false;
     }
 
     public void onStop(MinecraftClient client) {
@@ -144,8 +149,10 @@ public final class StationWorkflow {
         latestNavigationState = null;
         if (client != null) {
             BlockInteractionHelper.resetBlockBreaking(client);
+            setPlacementSneak(client, false);
         }
         phase = Phase.IDLE;
+        placementSneakHeld = false;
     }
 
     public EnsureResult tickEnsureReady(MinecraftClient client, Context context) {
@@ -158,6 +165,10 @@ public final class StationWorkflow {
         workflowTicks++;
         phaseTicks++;
         pruneBlockedStandPositions();
+        pruneBlockedStationPositions();
+        if (placementSneakHeld && (phase != Phase.WAITING_FOR_PLACEMENT_ACK || placementPos == null)) {
+            setPlacementSneak(client, false);
+        }
 
         if (context.matchesOpenHandler(client) && isCurrentStationStillUsable(client, context) && isWithinInteractRange(client, stationPos)) {
             phase = Phase.READY;
@@ -187,7 +198,11 @@ public final class StationWorkflow {
         }
 
         if (stationPos != null) {
-            return ensureOpenExistingStation(client, context);
+            EnsureResult existingStationResult = ensureOpenExistingStation(client, context);
+            if (existingStationResult.progress() != EnsureProgress.FAILED) {
+                return existingStationResult;
+            }
+            return fallbackToPlacedStation(client, context, existingStationResult.statusDetail());
         }
 
         if (!context.hasStationItemAvailable(client)) {
@@ -216,6 +231,10 @@ public final class StationWorkflow {
 
         workflowTicks++;
         pruneBlockedStandPositions();
+        pruneBlockedStationPositions();
+        if (placementSneakHeld) {
+            setPlacementSneak(client, false);
+        }
         context.closeOpenHandler(client);
 
         BlockPos target = resolveCleanupTarget(client, context);
@@ -461,6 +480,11 @@ public final class StationWorkflow {
         }
 
         phase = Phase.WAITING_FOR_PLACEMENT_ACK;
+        if (!placementSneakHeld) {
+            setPlacementSneak(client, true);
+            phaseTicks = 0;
+            return new EnsureResult(EnsureProgress.PENDING, "Preparing to place " + context.stationLabel() + "...");
+        }
         if (phaseTicks == 1 || phaseTicks % DEFAULT_PLACE_RETRY_TICKS == 0) {
             BlockHitResult hit = BlockInteractionHelper.findPlacementHitAfterFacing(client, placementPos);
             if (hit != null && InteractionRangeResolver.isWithinBlockInteractionRange(client, hit.getPos(), INTERACTION_SAFETY_MARGIN)) {
@@ -595,6 +619,9 @@ public final class StationWorkflow {
                 continue;
             }
             if (!context.isExistingStationUsable(client, pos)) {
+                continue;
+            }
+            if (isStationPositionBlocked(pos) || findAdjacentStandPos(client, pos) == null) {
                 continue;
             }
 
@@ -831,6 +858,32 @@ public final class StationWorkflow {
         blockedStandPositions.entrySet().removeIf(entry -> entry.getValue() == null || entry.getValue() <= workflowTicks);
     }
 
+    private void blockStationPosition(BlockPos pos) {
+        if (pos == null) {
+            return;
+        }
+        blockedStationPositions.put(pos.toImmutable(), workflowTicks + DEFAULT_STATION_POSITION_COOLDOWN_TICKS);
+    }
+
+    private boolean isStationPositionBlocked(BlockPos pos) {
+        if (pos == null) {
+            return false;
+        }
+        Integer expiryTick = blockedStationPositions.get(pos);
+        if (expiryTick == null) {
+            return false;
+        }
+        if (expiryTick <= workflowTicks) {
+            blockedStationPositions.remove(pos);
+            return false;
+        }
+        return true;
+    }
+
+    private void pruneBlockedStationPositions() {
+        blockedStationPositions.entrySet().removeIf(entry -> entry.getValue() == null || entry.getValue() <= workflowTicks);
+    }
+
     private EnsureResult repositionForInteraction(
         MinecraftClient client,
         Object owner,
@@ -867,6 +920,47 @@ public final class StationWorkflow {
         if (Objects.equals(cleanupTargetPos, targetPos)) {
             cleanupTargetPos = null;
         }
+    }
+
+    private EnsureResult fallbackToPlacedStation(MinecraftClient client, Context context, String originalFailure) {
+        if (context == null) {
+            return new EnsureResult(EnsureProgress.FAILED, originalFailure);
+        }
+
+        BlockPos failedStationPos = stationPos != null ? stationPos.toImmutable() : null;
+        if (failedStationPos != null) {
+            blockStationPosition(failedStationPos);
+        }
+
+        clearStationSelection();
+        clearPlacementTarget();
+        ackTracker.reset();
+        placementAttempts = 0;
+        openAttempts = 0;
+        phase = Phase.IDLE;
+        phaseTicks = 0;
+        failureDetail = "";
+
+        if (!context.hasStationItemAvailable(client)) {
+            return new EnsureResult(
+                EnsureProgress.NEED_STATION_ITEM,
+                "Reachable " + context.stationLabel() + " needed to continue"
+            );
+        }
+
+        if (!context.ensureStationItemReady(client)) {
+            return new EnsureResult(EnsureProgress.PENDING, "Preparing a nearby " + context.stationLabel() + "...");
+        }
+
+        return ensurePlacedStation(client, context);
+    }
+
+    private void setPlacementSneak(MinecraftClient client, boolean pressed) {
+        placementSneakHeld = pressed;
+        if (client == null || client.options == null) {
+            return;
+        }
+        client.options.sneakKey.setPressed(pressed);
     }
 
     private BlockPos currentPlayerStandPos(MinecraftClient client) {
